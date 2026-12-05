@@ -14,7 +14,7 @@ OTHER_PROJECT = "另一個專案的機密營業資料"
 
 @pytest.fixture
 async def backend(tmp_path: Path) -> AsyncIterator[SqliteFaissBackend]:
-    instance = SqliteFaissBackend(index_dir=tmp_path / "indices", cache_threshold=0.95)
+    instance = SqliteFaissBackend(index_dir=tmp_path / "indices")
     yield instance
     await instance.aclose()
 
@@ -134,53 +134,19 @@ async def test_delete_document_removes_only_that_document(backend: SqliteFaissBa
 
 async def test_delete_project_removes_all_project_data(backend: SqliteFaissBackend) -> None:
     await seed(backend)
-    await backend.cache_upsert("proj_a", "entry_1", [1.0, 0.0, 0.0])
 
     await backend.delete_project("proj_a")
 
     assert await backend.vector_search("proj_a", [1.0, 0.0, 0.0], limit=10) == []
     assert await backend.lexical_search("proj_a", "營業時間", limit=10) == []
-    assert await backend.cache_lookup("proj_a", [1.0, 0.0, 0.0]) is None
     assert [hit.chunk_id for hit in await backend.vector_search("proj_b", [1.0, 0.0, 0.0], 10)] == [
         "c3"
     ]
 
 
-async def test_cache_lookup_hits_above_threshold(backend: SqliteFaissBackend) -> None:
-    await backend.cache_upsert("proj_a", "entry_1", [1.0, 0.0, 0.0])
-
-    result = await backend.cache_lookup("proj_a", [0.99, 0.05, 0.0])
-
-    assert result is not None
-    entry_id, similarity = result
-    assert entry_id == "entry_1"
-    assert similarity >= 0.95
-
-
-async def test_cache_lookup_misses_below_threshold(backend: SqliteFaissBackend) -> None:
-    await backend.cache_upsert("proj_a", "entry_1", [1.0, 0.0, 0.0])
-
-    assert await backend.cache_lookup("proj_a", [0.0, 1.0, 0.0]) is None
-
-
-async def test_cache_is_isolated_per_project(backend: SqliteFaissBackend) -> None:
-    await backend.cache_upsert("proj_a", "entry_1", [1.0, 0.0, 0.0])
-
-    assert await backend.cache_lookup("proj_b", [1.0, 0.0, 0.0]) is None
-
-
-async def test_cache_clear_removes_entries(backend: SqliteFaissBackend) -> None:
-    await backend.cache_upsert("proj_a", "entry_1", [1.0, 0.0, 0.0])
-
-    await backend.cache_clear("proj_a")
-
-    assert await backend.cache_lookup("proj_a", [1.0, 0.0, 0.0]) is None
-
-
 async def test_empty_index_returns_empty_results(backend: SqliteFaissBackend) -> None:
     assert await backend.vector_search("proj_a", [1.0, 0.0, 0.0], limit=5) == []
     assert await backend.lexical_search("proj_a", "營業時間", limit=5) == []
-    assert await backend.cache_lookup("proj_a", [1.0, 0.0, 0.0]) is None
     await backend.delete_document("proj_a", "doc_1")
     await backend.delete_project("proj_a")
     await backend.upsert([])
@@ -196,22 +162,19 @@ async def test_search_with_mismatched_dimensions_returns_empty(
 
 async def test_index_is_persisted_across_instances(tmp_path: Path) -> None:
     index_dir = tmp_path / "indices"
-    writer = SqliteFaissBackend(index_dir=index_dir, cache_threshold=0.95)
+    writer = SqliteFaissBackend(index_dir=index_dir)
     await seed(writer)
-    await writer.cache_upsert("proj_a", "entry_1", [1.0, 0.0, 0.0])
     await writer.aclose()
 
-    reader = SqliteFaissBackend(index_dir=index_dir, cache_threshold=0.95)
+    reader = SqliteFaissBackend(index_dir=index_dir)
     try:
         vector_hits = await reader.vector_search("proj_a", [1.0, 0.0, 0.0], limit=5)
         lexical_hits = await reader.lexical_search("proj_a", "營業時間", limit=5)
-        cached = await reader.cache_lookup("proj_a", [1.0, 0.0, 0.0])
     finally:
         await reader.aclose()
 
     assert vector_hits[0].chunk_id == "c1"
     assert [hit.chunk_id for hit in lexical_hits] == ["c1"]
-    assert cached is not None and cached[0] == "entry_1"
 
 
 async def test_backend_satisfies_protocol(backend: SqliteFaissBackend) -> None:

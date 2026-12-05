@@ -88,8 +88,8 @@
     "Agent 先依對話脈絡改寫查詢（Query Rewriting），以向量與 BM25 進行混合檢索（Hybrid Search），用 Reciprocal Rank Fusion 融合後交給 Cross-encoder 重排序，再依來源可信度與時效加權。信心低於門檻時，不會生成錯誤的回覆。":
       "The agent rewrites the query against the conversation, runs hybrid search over vectors and BM25, fuses the results with Reciprocal Rank Fusion, reranks them with a cross-encoder and weights them by source trust and freshness. Below the confidence threshold, it does not make up an answer.",
     "有依據地回答，或記錄知識缺口": "Answer with evidence, or log a knowledge gap",
-    "以檢索到的段落進行 Grounded Generation，SSE 逐字串流並附上引用；相似問題命中語意快取（Semantic Cache）直接回答。答不出的問題進入知識缺口佇列，草擬答案、核准後寫回知識庫。":
-      "Grounded generation from the retrieved passages, streamed token by token over SSE with citations; near-duplicate questions are served from the semantic cache. Questions it cannot answer go to the knowledge-gap queue, where you draft, approve and write the answer back.",
+    "以檢索到的段落進行 Grounded Generation，SSE 逐字串流並附上引用。答不出的問題進入知識缺口佇列，草擬答案、核准後寫回知識庫。":
+      "Grounded generation from the retrieved passages, streamed token by token over SSE with citations. Questions it cannot answer go to the knowledge-gap queue, where you draft, approve and write the answer back.",
     "網站，共 128 頁": "Website, 128 pages",
     "完成": "Done",
     "退換貨政策.pdf": "returns-policy.pdf",

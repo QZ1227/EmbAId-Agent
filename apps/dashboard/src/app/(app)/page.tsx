@@ -87,7 +87,6 @@ function OverviewAnalytics({ projectId, t, locale }: { projectId: string; t: Tra
         />
         <Metric label={t("overview.satisfaction")} value={satisfaction} />
         <Metric label={t("overview.refusalRate")} value={percent(data.refusal_rate)} />
-        <Metric label={t("overview.cacheHitRate")} value={percent(data.cache_hit_rate)} />
         <Metric label={t("overview.averageConfidence")} value={confidence} />
         <Metric label={t("overview.staleDocuments")} value={count(data.stale_documents)} />
         <Metric label={t("overview.tokensUsed")} value={count(data.prompt_tokens + data.completion_tokens)} />

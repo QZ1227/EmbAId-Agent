@@ -53,10 +53,8 @@ class FakeChatModel:
 class FakeSearchBackend:
     def __init__(self) -> None:
         self.chunks: dict[str, IndexedChunk] = {}
-        self.cache: dict[str, tuple[str, list[float]]] = {}
         self.vector_results: list[SearchHit] | None = None
         self.lexical_results: list[SearchHit] | None = None
-        self.cache_result: tuple[str, float] | None = None
 
     async def upsert(self, chunks: list[IndexedChunk]) -> None:
         for chunk in chunks:
@@ -100,16 +98,3 @@ class FakeSearchBackend:
         if self.lexical_results is not None:
             return self.lexical_results
         return self._scored(project_id, limit)
-
-    async def cache_upsert(
-        self, project_id: str, entry_id: str, embedding: Sequence[float]
-    ) -> None:
-        self.cache[entry_id] = (project_id, list(embedding))
-
-    async def cache_lookup(
-        self, project_id: str, embedding: Sequence[float]
-    ) -> tuple[str, float] | None:
-        return self.cache_result
-
-    async def cache_clear(self, project_id: str) -> None:
-        self.cache.clear()

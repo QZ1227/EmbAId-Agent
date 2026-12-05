@@ -163,13 +163,9 @@ class SqliteFaissBackend:
     def __init__(
         self,
         index_dir: str | Path | None = None,
-        cache_threshold: float | None = None,
     ) -> None:
         settings = get_settings()
         self._dir = Path(index_dir if index_dir is not None else settings.faiss_index_dir)
-        self._threshold = (
-            settings.semantic_cache_threshold if cache_threshold is None else cache_threshold
-        )
         self._lock = asyncio.Lock()
         self._stores: dict[str, _VectorStore] = {}
         self._connection: aiosqlite.Connection | None = None
@@ -286,25 +282,3 @@ class SqliteFaissBackend:
             SearchHit(chunk_id=row[0], document_id=row[1], score=float(row[2]), rank=rank)
             for rank, row in enumerate(rows, start=1)
         ]
-
-    async def cache_upsert(self, project_id: str, entry_id: str, embedding: list[float]) -> None:
-        async with self._lock:
-            await asyncio.to_thread(
-                self._store(project_id, "cache").add, [(entry_id, None, embedding)]
-            )
-
-    async def cache_lookup(
-        self, project_id: str, embedding: list[float]
-    ) -> tuple[str, float] | None:
-        async with self._lock:
-            matches = await asyncio.to_thread(self._store(project_id, "cache").search, embedding, 1)
-        if not matches:
-            return None
-        entry_id, _, similarity = matches[0]
-        if similarity < self._threshold:
-            return None
-        return entry_id, similarity
-
-    async def cache_clear(self, project_id: str) -> None:
-        async with self._lock:
-            await asyncio.to_thread(self._store(project_id, "cache").clear)

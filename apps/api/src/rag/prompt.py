@@ -23,6 +23,8 @@ DEFAULT_PERSONA = (
 )
 
 GROUNDING_RULES = f"""## Answering rules
+- Answer the latest question in {QUESTION_OPEN} ... {QUESTION_CLOSE}. Use previous
+  turns to resolve references in that question.
 - Answer only using facts contained in {CONTEXT_OPEN} ... {CONTEXT_CLOSE}.
 - If the reference documents do not contain the answer, say so plainly and offer to hand
   the question to a human. Never guess and never fill gaps from general knowledge.
@@ -30,14 +32,15 @@ GROUNDING_RULES = f"""## Answering rules
   as S1, or bracketed markers such as [S1]. The user is shown the list of sources
   separately, so you never add citations, tags or markers inline.
 - Prefer recent, high-trust sources when the documents disagree.
-- Reply in {{locale}}. Match the user's wording and terminology.
+- Reply in {{locale}}. If the user explicitly asks for a different answer language,
+  honor that request. Match their wording and terminology.
 
 ## Clarifying questions
 - When the documents give different answers for different situations (for example
   members versus business customers, or two product versions) and the question does not
   say which one applies, do not guess. Ask one short clarifying question instead.
 - In that case, and only then, end your reply with one final line listing two to four
-  short choices the user can tap, written in {{locale}}, exactly like this:
+  short choices the user can tap, in the same language as the reply, exactly like this:
   {OPTIONS_OPEN} first choice | second choice{OPTIONS_CLOSE}
   This line is the single exception to the no-markers rule above.
 
@@ -68,8 +71,59 @@ def _attribute(value: str) -> str:
     return re.sub(r'[<>"\n\r]', " ", value).strip()
 
 
+_HAN = re.compile(r"[㐀-䶿一-鿿]")
+_KANA = re.compile(r"[ぁ-ゖァ-ヺ]")
+_ENGLISH_WORD = re.compile(r"\b[A-Za-z][a-z]+\b")
+
+_ENGLISH_CUE = re.compile(
+    r"\b(?:can|could|do|does|how|is|please|should|the|what|when|where|which|who|"
+    r"why|will|would|you|your)\b",
+    re.IGNORECASE,
+)
+_LANGUAGE_REQUEST = re.compile(
+    r"\b(?:answer|reply|respond) (?:to me )?in "
+    r"(?P<english>English|Chinese|Japanese)\b"
+    r"|(?:請|请)?用(?P<cjk>英文|英語|英语|中文|繁體中文|简体中文|日文|日語|日语)"
+    r"(?:來|来)?(?:回答|回覆|回复)"
+    r"|(?P<japanese>英語|中国語|日本語)で(?:回答|返答|答え)",
+    re.IGNORECASE,
+)
+_REQUEST_LOCALES = {
+    "english": "en", "英文": "en", "英語": "en", "英语": "en",
+    "chinese": "zh-TW", "中文": "zh-TW", "繁體中文": "zh-TW", "简体中文": "zh-CN",
+    "中国語": "zh-TW", "japanese": "ja", "日文": "ja", "日語": "ja", "日语": "ja",
+    "日本語": "ja",
+}
+
+
 def resolve_locale(project: Project, locale: str | None) -> str:
     return locale or project.default_locale or DEFAULT_LOCALE
+
+
+def resolve_reply_locale(
+    project: Project, question: str, explicit: str | None, conversation_locale: str | None
+) -> str:
+    """Infer script for clear prompts while preserving explicit caller language choices."""
+    if explicit:
+        return explicit
+
+    fallback = resolve_locale(project, conversation_locale)
+    language = fallback.split("-")[0].lower()
+    requested = _LANGUAGE_REQUEST.search(question)
+    if requested:
+        name = requested.group(requested.lastgroup or 0)
+        return _REQUEST_LOCALES[name.casefold()]
+    han = len(_HAN.findall(question))
+    kana = len(_KANA.findall(question))
+    english = len(_ENGLISH_WORD.findall(question))
+
+    if kana >= 2 or (kana > 0 and han > 0):
+        return fallback if language == "ja" else "ja"
+    if han >= 2 and english < han * 2:
+        return fallback if language == "zh" else "zh-TW"
+    if not han and not kana and english >= 2 and _ENGLISH_CUE.search(question):
+        return fallback if language == "en" else "en"
+    return fallback
 
 
 def build_system_prompt(project: Project, locale: str) -> str:

@@ -126,11 +126,9 @@ async def test_chat_reports_thinking_stages_before_answering(
 
     assert names.index("status") < names.index("token")
     assert stages[0] == "understand"
-    assert stages[-1] in {"compose", "cache_hit"}
-    if stages[-1] == "compose":
-        assert stages == ["understand", "search", "rerank", "compose"]
-        compose = [data for name, data in events if name == "status"][-1]
-        assert compose["sources"] >= 1
+    assert stages == ["understand", "search", "rerank", "compose"]
+    compose = [data for name, data in events if name == "status"][-1]
+    assert compose["sources"] >= 1
 
 
 async def test_low_confidence_reports_abstain_stage(
@@ -397,3 +395,175 @@ async def test_widget_theme_and_position_round_trip(authed_client: AsyncClient) 
 
     assert (await authed_client.put(url, json={"theme": "neon"})).status_code == 422
     assert (await authed_client.put(url, json={"position": "centre"})).status_code == 422
+
+
+async def test_similar_followup_runs_retrieval_and_generation_again(
+    authed_client: AsyncClient,
+    backend: FakeSearchBackend,
+    stub_providers: FakeChatModel,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy import func, select
+
+    from src.db.models import SemanticCacheEntry
+    from src.db.session import session_scope
+
+    project_id, raw_key = await _project_with_key(authed_client)
+    await _seed_chunk(backend, authed_client, project_id)
+    headers = {"X-API-Key": raw_key}
+
+    stub_providers.reply = "Returns are allowed within 30 days."
+    first = await authed_client.post(
+        "/v1/chat", json={"message": "How long do I have to return an item?"}, headers=headers
+    )
+    conversation_id = dict(parse_sse(first.text))["conversation"]["conversation_id"]
+
+    async with session_scope() as session:
+        row = SemanticCacheEntry(
+            project_id=project_id,
+            question="How long do I have to return an item?",
+            answer="STALE ANSWER",
+            citations={"items": []},
+        )
+        session.add(row)
+        await session.flush()
+        lookup = AsyncMock(return_value=(row.id, 1.0))
+        monkeypatch.setattr(backend, "cache_lookup", lookup, raising=False)
+
+    stub_providers.reply = "Check the exchange policy."
+    second = await authed_client.post(
+        "/v1/chat",
+        json={
+            "message": "How long do I have to exchange an item?",
+            "conversation_id": conversation_id,
+        },
+        headers=headers,
+    )
+    events = parse_sse(second.text)
+    assert "".join(data["text"] for name, data in events if name == "token") == stub_providers.reply
+    trace = dict(events)["trace"]
+    assert trace["cache_hit"] is False
+    lookup.assert_not_awaited()
+    assert trace["rewritten_query"] == "How long do I have to exchange an item?"
+    history = stub_providers.prompts[-1][1:-1]
+    assert [turn.type for turn in history] == ["human", "ai"]
+    async with session_scope() as session:
+        assert await session.scalar(select(func.count()).select_from(SemanticCacheEntry)) == 1
+
+
+async def test_chat_uses_latest_question_language_and_honors_explicit_override(
+    authed_client: AsyncClient, backend: FakeSearchBackend, stub_providers: FakeChatModel
+) -> None:
+    project_id, raw_key = await _project_with_key(authed_client)
+    await _seed_chunk(backend, authed_client, project_id)
+    headers = {"X-API-Key": raw_key}
+    first = await authed_client.post(
+        "/v1/chat",
+        json={"message": "What is your refund policy?", "locale": "en"},
+        headers=headers,
+    )
+    conversation_id = dict(parse_sse(first.text))["conversation"]["conversation_id"]
+
+    second = await authed_client.post(
+        "/v1/chat",
+        json={"message": "請問退貨期限是多少天？", "conversation_id": conversation_id},
+        headers=headers,
+    )
+    assert second.status_code == 200
+    assert "Reply in zh-TW" in str(stub_providers.prompts[-1][0].content)
+
+    third = await authed_client.post(
+        "/v1/chat",
+        json={"message": "可以換貨嗎？", "conversation_id": conversation_id, "locale": "en"},
+        headers=headers,
+    )
+    assert third.status_code == 200
+    assert "Reply in en" in str(stub_providers.prompts[-1][0].content)
+
+
+async def test_disconnect_cancels_retrieval(
+    authed_client: AsyncClient,
+    backend: FakeSearchBackend,
+    stub_providers: FakeChatModel,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from fastapi import Request
+
+    from src.api.deps import key_context
+    from src.api.routers.chat import ChatRequest, chat
+    from src.db.session import session_scope
+
+    _, raw_key = await _project_with_key(authed_client)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    worker: asyncio.Task | None = None
+
+    async def prepare(*args: object, **kwargs: object) -> None:
+        nonlocal worker
+        worker = asyncio.current_task()
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(pipeline, "prepare", prepare)
+
+    async with session_scope() as session:
+        request = Request({"type": "http", "headers": []})
+        context = await key_context(request, session, raw_key)
+        response = await chat(ChatRequest(message="退貨政策？"), request, session, context)
+        stream = aiter(response.body_iterator)
+        assert "event: conversation" in await anext(stream)
+        next_frame = asyncio.ensure_future(anext(stream))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            next_frame.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await next_frame
+            assert cancelled.is_set()
+        finally:
+            if worker is not None and not worker.done():
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    ("question", "fallback", "expected"),
+    [
+        ("How can I return a product?", "zh-TW", "en"),
+        ("請問 SDK 怎麼安裝？", "en-US", "zh-TW"),
+        ("API v2", "zh-TW", "zh-TW"),
+        ("example.com", "zh-TW", "zh-TW"),
+        ("找不到辦法。請用英文回答。", "zh-TW", "en"),
+        ("Please answer in Chinese. How do exchanges work?", "en", "zh-TW"),
+    ],
+)
+def test_resolve_reply_locale(question: str, fallback: str, expected: str) -> None:
+    from src.db.models import Project
+    from src.rag.prompt import resolve_reply_locale
+
+    assert resolve_reply_locale(Project(default_locale=fallback), question, None, None) == expected
+
+
+async def test_rewrite_uses_history_only_for_followups() -> None:
+    from src.rag.rewrite import rewrite_query
+    from src.rag.types import ChatTurn
+
+    previous = "How do I start a return?"
+    history = [ChatTurn(role="user", content=previous)]
+    model = FakeChatModel(reply=previous)
+    standalone = "How can I find documents that mention exchanges?"
+    assert await rewrite_query(model, standalone, history) == standalone
+    assert not model.prompts
+
+    followup = "What about exchanges?"
+    assert await rewrite_query(model, followup, history) == followup
+    assert len(model.prompts) == 1
+
+    model.reply = "How do I start an exchange?"
+    assert await rewrite_query(model, followup, history) == model.reply

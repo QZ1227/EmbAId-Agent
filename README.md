@@ -69,8 +69,8 @@ you control. When a visitor asks something, the agent works through the question
 evidence is strong enough — and only then writes a grounded answer, streamed token by token and
 linked back to the passages it came from.
 
-The current implementation follows a predefined retrieval pipeline, with an optional semantic
-answer cache. A score threshold determines whether to generate an answer or decline. Model-selected
+The current implementation follows a predefined retrieval pipeline for every new question.
+A score threshold determines whether to generate an answer or decline. Model-selected
 tools, clarification, and repeated retrieval are planned; see the
 [roadmap](#roadmap-agentic-retrieval).
 
@@ -240,7 +240,6 @@ sequenceDiagram
 | Stage | Emitted when | Detail fields |
 | --- | --- | --- |
 | `understand` | The agent starts working on the question | — |
-| `cache_hit` | A near-identical question was answered before | `sources` |
 | `search` | The rewritten query goes to hybrid retrieval | `query` |
 | `rerank` | Fused candidates are being reordered | `candidates` |
 | `compose` | Evidence cleared the gate; the answer is being written | `sources`, `confidence` |
@@ -265,9 +264,7 @@ configuration; everything is timed and recorded in the trace.
 
 ```mermaid
 flowchart TD
-    q["Incoming question<br/>+ conversation history"] --> cache{"Semantic cache<br/><i>optional</i>"}
-    cache -->|"cosine ≥ threshold"| hit["Return cached answer<br/>+ original citations"]
-    cache -->|"miss"| rewrite["Query rewrite<br/>resolve pronouns and ellipsis<br/>against recent turns"]
+    q["Incoming question<br/>+ conversation history"] --> rewrite["Query rewrite<br/>resolve pronouns and ellipsis<br/>against recent turns"]
 
     rewrite --> fan{{"Parallel retrieval"}}
     fan --> vec["Vector search<br/>embedding kNN"]
@@ -286,7 +283,7 @@ flowchart TD
 
     prompt --> stream["Stream tokens over SSE"]
     stream --> emit["Emit citations, trace, done"]
-    emit --> store["Persist message + trace<br/>warm the semantic cache"]
+    emit --> store["Persist message + trace"]
 ```
 
 **Why fusion instead of vector-only.** Dense retrieval is strong on paraphrase and weak on exact
@@ -345,11 +342,12 @@ OpenCC, so 「退貨」 and 「退货」 match.
 
 ### 2. Query understanding
 
-Follow-up questions are usually unanswerable on their own ("what about the card?"). When there is
-conversation history, the agent asks the chat model to rewrite the latest question into a
-standalone query, resolving pronouns and ellipsis against the recent turns. The rewritten query is
-what gets retrieved, and both versions are kept in the trace. A first question with no history
-skips this step.
+When a question refers to an earlier turn ("what about the card?"), the agent uses recent history
+to resolve pronouns and omitted details into a standalone query. Self-contained questions go straight
+to retrieval. The trace records both the original question and the query used for retrieval.
+For clear Chinese, English, or Japanese questions, the reply follows the latest question by default.
+The API can set an explicit reply locale; ambiguous inputs fall back to the conversation or project
+locale.
 
 ### 3. Hybrid retrieval
 
@@ -416,12 +414,6 @@ records a normalized, deduplicated knowledge gap with an occurrence counter.
 The prompt carries the persona and system prompt, the numbered passages, and an instruction to
 answer only from them and cite by number. Tokens stream over SSE; citations resolve back to
 document titles and URLs. After completion the message and its trace are persisted.
-
-### 9. Semantic cache
-
-Before any of the above, the question embedding is compared with previously answered questions in
-the same project. At cosine similarity ≥ `SEMANTIC_CACHE_THRESHOLD` the cached answer and its
-original citations are returned, and the visitor sees a `cache_hit` step instead of a search.
 
 ---
 
@@ -510,7 +502,6 @@ vectors, so a crawl can be cleanly undone in one action.
 - Reciprocal rank fusion with normalized scores
 - Optional cross-encoder reranking
 - Trust weighting and staleness penalties applied before the confidence gate
-- Semantic answer cache with a cosine-similarity threshold
 - Citations resolved back to document title and URL
 - Per-project confidence threshold with multilingual refusal
 - Chinese-aware text handling (jieba segmentation, OpenCC normalization)
@@ -536,7 +527,7 @@ vectors, so a crawl can be cleanly undone in one action.
 - Retrieval trace persisted per message and viewable in the dashboard
 - Analytics with period-over-period deltas: conversation and message volume, answered vs refused
   per day, confidence distribution against the project threshold, conversation channels,
-  satisfaction, cache hit rate, stale documents, token usage — each chart with a data-table view
+  satisfaction, stale documents, token usage — each chart with a data-table view
 - Knowledge-gap queue with occurrence counts, LLM-drafted answers, and one-click promotion into
   the knowledge base
 - Message-level thumbs up and down feedback
@@ -617,7 +608,7 @@ EmbAId-Agent/
 │   │   │   ├── config.py        Environment-backed settings
 │   │   │   ├── db/              SQLAlchemy models, async session, id helpers
 │   │   │   ├── search/          Backend protocol + sqlite_faiss, postgres, factory
-│   │   │   ├── rag/             pipeline, retriever, rerank, rewrite, cache, prompt
+│   │   │   ├── rag/             pipeline, retriever, rerank, rewrite, prompt
 │   │   │   ├── ingestion/       loaders, web crawl, connectors, chunking, contextual, jobs
 │   │   │   ├── providers/       Chat and embedding provider registry
 │   │   │   ├── security/        argon2, JWT, API key hashing, HMAC signing
@@ -889,7 +880,7 @@ With Azure, the model name is the **deployment name** you created in Azure, not 
 
 **Changing the embedding model** makes existing vectors incompatible. Re-index each project from
 the dashboard afterwards. With the Postgres backend the vector column has a fixed size, so also
-drop the search tables once (`DROP TABLE search_chunks, search_cache;`); they are recreated with
+drop the search table once (`DROP TABLE search_chunks;`); it is recreated with
 the new size when the API restarts.
 
 ### Storage and jobs
@@ -919,8 +910,6 @@ values live in `apps/api/src/config.py` and `apps/api/.env.example`.
 | `RERANK_MODEL` | Cross-encoder used for reranking (multilingual by default). |
 | `RERANK_PROVIDER` | `local` (the cross-encoder above), or `cohere` / `jina` for their hosted rerank APIs with `COHERE_API_KEY` / `JINA_API_KEY`. Hosted reranking needs no extra install, but sends each question's candidate passages to that service. |
 | `RERANK_API_MODEL` | Model for the hosted reranker; defaults to `rerank-v3.5` (Cohere) or `jina-reranker-v2-base-multilingual` (Jina). |
-| `SEMANTIC_CACHE_ENABLED` | Reuse answers for near-identical questions. |
-| `SEMANTIC_CACHE_THRESHOLD` | Cosine similarity required for a cache hit. |
 | `CONTEXTUAL_EMBEDDING_ENABLED` | LLM-written locating sentence per chunk at index time: better retrieval, one model call per chunk. |
 | `DOCUMENT_STALENESS_DAYS` | Age after which a document is treated as stale and down-weighted. |
 
@@ -1124,7 +1113,7 @@ envelope `{"detail": {"code": "...", "message": "..."}}`.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/v1/projects/{id}/analytics` | Volume, answered vs refused per day, confidence histogram, channels, satisfaction, refusal and cache rates, tokens, and the previous period for deltas |
+| `GET` | `/v1/projects/{id}/analytics` | Volume, answered vs refused per day, confidence histogram, channels, satisfaction, refusal rate, tokens, and the previous period for deltas |
 | `GET` | `/v1/projects/{id}/knowledge-gaps` | Unanswered questions by frequency |
 | `POST` | `/v1/knowledge-gaps/{id}/draft-answer` | LLM-drafted answer for review |
 | `POST` | `/v1/knowledge-gaps/{id}/approve` | Promote the answer into the knowledge base |
@@ -1149,7 +1138,6 @@ erDiagram
     PROJECT ||--o{ TAG : defines
     PROJECT ||--o{ CONVERSATION : serves
     PROJECT ||--o{ FLAGGED_QUESTION : "collects gaps"
-    PROJECT ||--o{ SEMANTIC_CACHE_ENTRY : caches
     PROJECT ||--o{ WEBHOOK_ENDPOINT : notifies
 
     INGESTION_SOURCE ||--o{ DOCUMENT : produces
@@ -1284,12 +1272,12 @@ rate. The `sk_` key that can actually change things never reaches a browser.
 
 **Retrieval traces.** Every answer stores the query as rewritten, per-backend hits with ranks and
 scores, fused and trust-weighted scores, final confidence against the threshold, whether the
-assistant answered, and per-stage timings (cache lookup, rewrite, embed, search, fuse, rerank,
+assistant answered, and per-stage timings (rewrite, embed, search, fuse, rerank,
 load, generate). The dashboard renders this as a trace viewer, so "why did it say that" is a
 question with a concrete answer.
 
 **Analytics.** Conversation and message volume, satisfaction from thumbs up and down, refusal rate,
-cache hit rate, average confidence, stale document count, and token usage — per project over a
+average confidence, stale document count, and token usage — per project over a
 selectable window.
 
 **Knowledge gaps.** Refused questions are normalized, deduplicated, and counted. High-frequency

@@ -20,7 +20,7 @@ async def backend() -> AsyncIterator[QdrantBackend]:
     # In-process by default; TEST_QDRANT_URL=http://localhost:6333 runs against a real server.
     url = os.environ.get("TEST_QDRANT_URL", ":memory:")
     instance = QdrantBackend(
-        url=url, collection_prefix=f"test_{uuid.uuid4().hex[:8]}", cache_threshold=0.95
+        url=url, collection_prefix=f"test_{uuid.uuid4().hex[:8]}"
     )
     yield instance
     if url != ":memory:":
@@ -144,53 +144,19 @@ async def test_delete_document_removes_only_that_document(backend: QdrantBackend
 
 async def test_delete_project_removes_all_project_data(backend: QdrantBackend) -> None:
     await seed(backend)
-    await backend.cache_upsert("proj_a", "entry_1", [1.0, 0.0, 0.0])
 
     await backend.delete_project("proj_a")
 
     assert await backend.vector_search("proj_a", [1.0, 0.0, 0.0], limit=10) == []
     assert await backend.lexical_search("proj_a", "營業時間", limit=10) == []
-    assert await backend.cache_lookup("proj_a", [1.0, 0.0, 0.0]) is None
     assert [hit.chunk_id for hit in await backend.vector_search("proj_b", [1.0, 0.0, 0.0], 10)] == [
         "c3"
     ]
 
 
-async def test_cache_lookup_hits_above_threshold(backend: QdrantBackend) -> None:
-    await backend.cache_upsert("proj_a", "entry_1", [1.0, 0.0, 0.0])
-
-    result = await backend.cache_lookup("proj_a", [0.99, 0.05, 0.0])
-
-    assert result is not None
-    entry_id, similarity = result
-    assert entry_id == "entry_1"
-    assert similarity >= 0.95
-
-
-async def test_cache_lookup_misses_below_threshold(backend: QdrantBackend) -> None:
-    await backend.cache_upsert("proj_a", "entry_1", [1.0, 0.0, 0.0])
-
-    assert await backend.cache_lookup("proj_a", [0.0, 1.0, 0.0]) is None
-
-
-async def test_cache_is_isolated_per_project(backend: QdrantBackend) -> None:
-    await backend.cache_upsert("proj_a", "entry_1", [1.0, 0.0, 0.0])
-
-    assert await backend.cache_lookup("proj_b", [1.0, 0.0, 0.0]) is None
-
-
-async def test_cache_clear_removes_entries(backend: QdrantBackend) -> None:
-    await backend.cache_upsert("proj_a", "entry_1", [1.0, 0.0, 0.0])
-
-    await backend.cache_clear("proj_a")
-
-    assert await backend.cache_lookup("proj_a", [1.0, 0.0, 0.0]) is None
-
-
 async def test_empty_index_returns_empty_results(backend: QdrantBackend) -> None:
     assert await backend.vector_search("proj_a", [1.0, 0.0, 0.0], limit=5) == []
     assert await backend.lexical_search("proj_a", "營業時間", limit=5) == []
-    assert await backend.cache_lookup("proj_a", [1.0, 0.0, 0.0]) is None
     await backend.delete_document("proj_a", "doc_1")
     await backend.delete_project("proj_a")
     await backend.upsert([])

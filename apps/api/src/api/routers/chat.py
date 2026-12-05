@@ -2,7 +2,10 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
+from contextlib import aclosing
+from datetime import UTC, datetime, timedelta
 
+from anyio import CancelScope
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -12,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ...config import get_settings
 from ...db.models import Conversation, Message, Project
 from ...providers.registry import ProviderNotConfiguredError, build_chat_model, build_embeddings
-from ...rag import cache, pipeline
+from ...rag import pipeline
 from ...rag.options import OptionsFilter
 from ...rag.types import ChatTurn
 from ...search.factory import get_search_backend
@@ -110,8 +113,8 @@ async def _resolve_conversation(
 async def _load_history(session: AsyncSession, conversation_id: str) -> list[ChatTurn]:
     result = await session.execute(
         select(Message)
-        .where(Message.conversation_id == conversation_id)
-        .order_by(Message.created_at.desc())
+        .where(Message.conversation_id == conversation_id, Message.content != "")
+        .order_by(Message.created_at.desc(), Message.id.desc())
         .limit(HISTORY_LIMIT)
     )
     rows = list(result.scalars().all())
@@ -131,22 +134,37 @@ async def chat(
     )
     history = await _load_history(session, conversation.id)
 
-    session.add(Message(conversation_id=conversation.id, role="user", content=payload.message))
-    assistant = Message(conversation_id=conversation.id, role="assistant", content="")
+    # Database defaults can give both messages the same timestamp in a transaction.
+    sent_at = datetime.now(UTC)
+    session.add(
+        Message(
+            conversation_id=conversation.id,
+            role="user",
+            content=payload.message,
+            created_at=sent_at,
+        )
+    )
+    assistant = Message(
+        conversation_id=conversation.id,
+        role="assistant",
+        content="",
+        created_at=sent_at + timedelta(microseconds=1),
+    )
     session.add(assistant)
     await session.flush()
 
     conversation_id = conversation.id
     assistant_id = assistant.id
-    locale = payload.locale or conversation.locale
+    conversation_locale = conversation.locale
     await session.commit()
 
     async def event_stream() -> AsyncIterator[str]:
         # A failure after the response has started cannot change the status code, so it
         # is reported in-band and the client can tell it from a normal end of stream.
         try:
-            async for frame in answer_stream():
-                yield frame
+            async with aclosing(answer_stream()) as frames:
+                async for frame in frames:
+                    yield frame
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -168,35 +186,41 @@ async def chat(
 
         # Run retrieval in the background and relay each stage as it starts, so the
         # client can show the assistant thinking instead of a silent wait.
-        stages: asyncio.Queue[tuple[str, dict[str, object]]] = asyncio.Queue()
+        stages: asyncio.Queue[tuple[str, dict[str, object]] | None] = asyncio.Queue()
 
         async def report(name: str, detail: dict[str, object]) -> None:
-            await stages.put((name, detail))
+            stages.put_nowait((name, detail))
 
-        task = asyncio.create_task(
-            pipeline.prepare(
-                session=session,
-                project=project,
-                runtime=runtime,
-                question=payload.message,
-                history=history,
-                locale=locale,
-                on_stage=report,
-            )
-        )
-        while not task.done() or not stages.empty():
-            getter = asyncio.ensure_future(stages.get())
-            done, _ = await asyncio.wait({getter, task}, return_when=asyncio.FIRST_COMPLETED)
-            if getter in done:
-                name, detail = getter.result()
+        async def prepare() -> pipeline.PreparedAnswer:
+            try:
+                return await pipeline.prepare(
+                    session=session,
+                    project=project,
+                    runtime=runtime,
+                    question=payload.message,
+                    history=history,
+                    locale=payload.locale,
+                    conversation_locale=conversation_locale,
+                    on_stage=report,
+                )
+            finally:
+                stages.put_nowait(None)
+
+        task = asyncio.create_task(prepare())
+        try:
+            while (stage := await stages.get()) is not None:
+                name, detail = stage
                 yield _frame("status", {"stage": name, **detail})
-            else:
-                getter.cancel()
-        prepared = task.result()
+            prepared = task.result()
+        finally:
+            # The task shares the request session. Let it exit before the session closes.
+            task.cancel()
+            with CancelScope(shield=True):
+                await asyncio.gather(task, return_exceptions=True)
 
         stored = await session.get(Message, assistant_id)
         if stored is not None:
-            stored.citations = cache.serialize_citations(prepared.citations)
+            stored.citations = {"items": [citation.as_dict() for citation in prepared.citations]}
             stored.confidence_score = prepared.confidence
             stored.retrieval_trace = prepared.trace.as_dict()
             await session.commit()
@@ -227,25 +251,13 @@ async def chat(
             stored.content = answer
             stored.retrieval_trace = prepared.trace.as_dict()
 
-        if prepared.cacheable and answer.strip():
-            await cache.store(
-                session=session,
-                project=project,
-                search=runtime.search,
-                embeddings=runtime.embeddings,
-                question=payload.message,
-                answer=answer,
-                citations=prepared.citations,
-                embedding=prepared.question_embedding,
-            )
         await session.commit()
 
         yield _frame(
             "done",
             {
                 "answered": prepared.trace.answered,
-                # a semantic-cache hit skips retrieval, so there is no evidence score to report
-                "confidence": None if prepared.trace.cache_hit else round(prepared.confidence, 2),
+                "confidence": round(prepared.confidence, 2),
                 # a low-confidence refusal is logged as a knowledge gap (pipeline.flag_question)
                 "flagged": prepared.trace.refusal_reason == "low_confidence",
             },

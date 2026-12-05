@@ -237,6 +237,8 @@ class FlaggedQuestion(Base):
 
 
 class SemanticCacheEntry(Base):
+    """Legacy records retained for upgrades and project deletion."""
+
     __tablename__ = "semantic_cache"
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True, default=ids.cache_entry_id)
