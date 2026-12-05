@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 
+import { IconTrash } from "@/components/icons";
 import { PageHeader, RequireProject } from "@/components/page";
 import {
   Button,
@@ -9,6 +10,7 @@ import {
   CardBody,
   CardHeader,
   Field,
+  IconButton,
   InlineNotice,
   InlineSuccess,
   Input,
@@ -166,7 +168,7 @@ function General({ project, t }: { project: Project; t: TranslateFn }) {
             onChange={(e) => setEmbeddingModel(e.target.value)}
           />
         </Field>
-        <Field label={t("project.confidenceThreshold")} hint={t("project.confidenceThresholdHint")}>
+        <Field label={t("project.confidenceThreshold")} info={t("project.confidenceThresholdHint")}>
           <Input
             type="number"
             step="0.05"
@@ -176,7 +178,7 @@ function General({ project, t }: { project: Project; t: TranslateFn }) {
             onChange={(e) => setThreshold(Number(e.target.value))}
           />
         </Field>
-        <Field label={t("project.stalenessDays")} hint={t("project.stalenessDaysHint")}>
+        <Field label={t("project.stalenessDays")} info={t("project.stalenessDaysHint")}>
           <Input
             type="number"
             min="1"
@@ -285,9 +287,9 @@ function Webhooks({ projectId, t }: { projectId: string; t: TranslateFn }) {
                       <Button size="sm" onClick={() => void api.webhooks.test(hook.id)}>
                         {t("settings.testWebhook")}
                       </Button>
-                      <Button size="sm" onClick={() => void api.webhooks.remove(hook.id).then(reload)}>
-                        {t("common.delete")}
-                      </Button>
+                      <IconButton type="button" label={t("common.delete")} onClick={() => void api.webhooks.remove(hook.id).then(reload)}>
+                        <IconTrash size={17} aria-hidden="true" />
+                      </IconButton>
                     </td>
                   </tr>
                 ))}
