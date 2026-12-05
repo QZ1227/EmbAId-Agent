@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
+import { IconTrash } from "@/components/icons";
 import { DEFAULT_ACCENT, previewTransport, toEmbedConfig, useChatWidget } from "@/components/live-widget";
 import { PageHeader, RequireProject } from "@/components/page";
 import {
@@ -12,6 +13,7 @@ import {
   CardHeader,
   Dialog,
   Field,
+  IconButton,
   InlineSuccess,
   Input,
   LoadingBlock,
@@ -152,7 +154,7 @@ function Studio({ projectId, t, locale }: { projectId: string; t: TranslateFn; l
       <Card>
         <CardHeader title={t("widget.appearance")} />
         <CardBody>
-          <Field label={t("project.template")} hint={t("widget.templateHint")}>
+          <Field label={t("project.template")} info={t("widget.templateHint")}>
             <Select value={templateKey} onChange={(e) => onTemplatePick(e.target.value)}>
               <option value="">{t("project.noTemplate")}</option>
               {templates.map((tpl) => (
@@ -245,8 +247,9 @@ function Studio({ projectId, t, locale }: { projectId: string; t: TranslateFn; l
                       )
                     }
                   />
-                  <Button
-                    size="sm"
+                  <IconButton
+                    type="button"
+                    label={`${t("common.remove")} · ${t("widget.suggestedQuestions")} ${i + 1}`}
                     onClick={() =>
                       set(
                         "suggested_questions",
@@ -254,8 +257,8 @@ function Studio({ projectId, t, locale }: { projectId: string; t: TranslateFn; l
                       )
                     }
                   >
-                    {t("common.remove")}
-                  </Button>
+                    <IconTrash size={17} aria-hidden="true" />
+                  </IconButton>
                 </div>
               ))}
               {config.suggested_questions.length < 6 && (

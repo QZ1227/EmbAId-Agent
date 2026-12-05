@@ -2,13 +2,18 @@
 
 import {
   useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
   type ReactNode,
   type SelectHTMLAttributes,
   type TextareaHTMLAttributes,
 } from "react";
-import { IconAlert, IconCheck, IconX } from "./icons";
+import { useI18n } from "@/lib/i18n";
+import { IconAlert, IconCheck, IconChevronDown, IconInfo, IconX } from "./icons";
 import styles from "./ui.module.css";
 
 type ButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "dangerSolid";
@@ -60,6 +65,80 @@ export function IconButton({ label, children, className, ...props }: IconButtonP
     <button className={[styles.iconButton, className ?? ""].join(" ")} aria-label={label} title={label} {...props}>
       {children}
     </button>
+  );
+}
+
+export function InfoHint({ children }: { children: ReactNode }) {
+  const { t } = useI18n();
+  const id = useId();
+  const [preview, setPreview] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const open = preview || pinned;
+  const position = useRef<HTMLSpanElement>(null);
+  const popup = useRef<HTMLSpanElement>(null);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const anchor = position.current;
+    const content = popup.current;
+    if (!anchor || !content) return;
+    function align() {
+      if (!anchor || !content) return;
+      const rect = anchor.getBoundingClientRect();
+      const gutter = 8;
+      const rightEdge = window.innerWidth - gutter - content.offsetWidth;
+      const left = Math.max(gutter, Math.min(rect.left, rightEdge));
+      content.style.left = `${left - rect.left}px`;
+      content.style.top = rect.bottom + content.offsetHeight > window.innerHeight - gutter && rect.top > content.offsetHeight
+        ? `${-content.offsetHeight}px`
+        : "100%";
+    }
+    align();
+    window.addEventListener("resize", align);
+    window.addEventListener("scroll", align, true);
+    return () => {
+      window.removeEventListener("resize", align);
+      window.removeEventListener("scroll", align, true);
+    };
+  }, [open]);
+
+  return (
+    <span
+      className={styles.infoHint}
+      ref={position}
+      onPointerEnter={(event) => { if (event.pointerType === "mouse") setPreview(true); }}
+      onPointerLeave={() => setPreview(false)}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) {
+          setPreview(false);
+          setPinned(false);
+        }
+      }}
+    >
+      <button
+        type="button"
+        className={styles.infoButton}
+        aria-label={t("common.moreInfo")}
+        aria-expanded={open}
+        aria-controls={open ? id : undefined}
+        aria-describedby={open ? id : undefined}
+        onFocus={() => setPreview(true)}
+        onClick={() => {
+          setPinned(!pinned);
+          setPreview(false);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && open) {
+            event.stopPropagation();
+            setPreview(false);
+            setPinned(false);
+          }
+        }}
+      >
+        <IconInfo size={16} aria-hidden="true" />
+      </button>
+      {open ? <span className={styles.infoText} id={id} ref={popup}>{children}</span> : null}
+    </span>
   );
 }
 
@@ -131,16 +210,21 @@ export function Card({ children, className }: { children: ReactNode; className?:
 export function CardHeader({
   title,
   subtitle,
+  info,
   action,
 }: {
   title: ReactNode;
   subtitle?: ReactNode;
+  info?: ReactNode;
   action?: ReactNode;
 }) {
   return (
     <div className={styles.cardHeader}>
       <div>
-        <div className={styles.cardTitle}>{title}</div>
+        <div className={styles.titleWithInfo}>
+          <div className={styles.cardTitle}>{title}</div>
+          {info ? <InfoHint>{info}</InfoHint> : null}
+        </div>
         {subtitle ? <div className={styles.cardSubtitle}>{subtitle}</div> : null}
       </div>
       {action}
@@ -177,6 +261,7 @@ export function Field({
   htmlFor,
   optional,
   hint,
+  info,
   error,
   children,
 }: {
@@ -184,16 +269,20 @@ export function Field({
   htmlFor?: string;
   optional?: string;
   hint?: ReactNode;
+  info?: ReactNode;
   error?: ReactNode;
   children: ReactNode;
 }) {
   return (
     <div className={styles.field}>
       {label ? (
-        <label className={styles.label} htmlFor={htmlFor}>
-          {label}
-          {optional ? <span className={styles.optional}>{optional}</span> : null}
-        </label>
+        <div className={styles.titleWithInfo}>
+          <label className={styles.label} htmlFor={htmlFor}>
+            {label}
+            {optional ? <span className={styles.optional}>{optional}</span> : null}
+          </label>
+          {info ? <InfoHint>{info}</InfoHint> : null}
+        </div>
       ) : null}
       {children}
       {hint ? <span className={styles.hint}>{hint}</span> : null}
@@ -212,9 +301,12 @@ export function Textarea({ className, ...props }: TextareaHTMLAttributes<HTMLTex
 
 export function Select({ className, children, ...props }: SelectHTMLAttributes<HTMLSelectElement>) {
   return (
-    <select className={[styles.select, className ?? ""].join(" ")} {...props}>
-      {children}
-    </select>
+    <span className={styles.selectWrap}>
+      <select className={[styles.select, className ?? ""].join(" ")} {...props}>
+        {children}
+      </select>
+      <IconChevronDown className={styles.selectArrow} size={16} aria-hidden="true" />
+    </span>
   );
 }
 

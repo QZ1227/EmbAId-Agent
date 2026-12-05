@@ -87,6 +87,7 @@ const zhTW = {
     liveCta: "安裝驗證",
   },
   common: {
+    moreInfo: "詳細資訊",
     appName: "EmbAId Agent",
     tagline: "EmbAId 智嵌管理後台",
     loading: "載入中",

@@ -2,7 +2,7 @@
 
 import type { ReactNode } from "react";
 
-import { Button, StateBlock } from "@/components/ui";
+import { Button, InfoHint, StateBlock } from "@/components/ui";
 import { useI18n } from "@/lib/i18n";
 import { useProjects } from "@/lib/project-context";
 
@@ -18,8 +18,10 @@ export function PageHeader({
   return (
     <header className="page-header">
       <div>
-        <h1 className="page-title">{title}</h1>
-        {subtitle ? <p className="page-subtitle">{subtitle}</p> : null}
+        <div className="page-title-group">
+          <h1 className="page-title">{title}</h1>
+          {subtitle ? <InfoHint>{subtitle}</InfoHint> : null}
+        </div>
       </div>
       {actions ? <div className="page-actions">{actions}</div> : null}
     </header>

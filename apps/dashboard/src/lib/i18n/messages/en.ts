@@ -89,6 +89,7 @@ const en: LocaleMessages = {
     liveCta: "Verify install",
   },
   common: {
+    moreInfo: "More information",
     appName: "EmbAId Agent",
     tagline: "Management console",
     loading: "Loading",

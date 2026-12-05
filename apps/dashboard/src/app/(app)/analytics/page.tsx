@@ -112,7 +112,7 @@ function Report({ data, t, locale }: { data: Analytics; t: TranslateFn; locale: 
         </Card>
 
         <Card>
-          <CardHeader title={t("analytics.confidenceDist")} subtitle={t("analytics.confidenceHint")} />
+          <CardHeader title={t("analytics.confidenceDist")} info={t("analytics.confidenceHint")} />
           <CardBody>
             <Histogram
               ariaLabel={t("analytics.confidenceDist")}

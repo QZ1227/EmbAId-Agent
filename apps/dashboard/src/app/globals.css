@@ -874,6 +874,12 @@ select {
   margin-bottom: 24px;
 }
 
+.page-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .page-title {
   margin: 0;
   font-size: 22px;
