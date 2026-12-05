@@ -14,8 +14,13 @@ interface Stage {
   detail: Record<string, unknown>;
 }
 
+type QuestionSource = "typed" | "starter" | "clarification";
+type SuggestionSource = Exclude<QuestionSource, "typed">;
+
 interface Turn {
   question: string;
+  source: QuestionSource;
+  controller: AbortController;
   userRow: HTMLElement;
   startedAt: number;
   typing: HTMLElement | null;
@@ -33,7 +38,6 @@ interface Turn {
   shown: number;
   revealTimer: number;
   streamDone: boolean;
-  finished: boolean;
   citations: Citation[];
   messageId: string | null;
   done: DoneInfo | null;
@@ -66,8 +70,10 @@ export class ChatWidget {
   private sendButton!: HTMLButtonElement;
   private status!: HTMLElement;
   private presence!: HTMLElement;
-  /** Tappable suggestions above the composer: starter questions, then follow-up choices. */
-  private tray!: HTMLElement;
+  private starterTray!: HTMLElement;
+  private clarificationTray!: HTMLElement;
+  private remainingStarters: string[] = [];
+  private activeTurn: Turn | null = null;
 
   constructor(options: EmbedOptions, doc: Document = document) {
     this.doc = doc;
@@ -99,7 +105,7 @@ export class ChatWidget {
   /** Apply new settings in place (the conversation starts over). */
   update(config: Partial<WidgetConfig>): void {
     this.config = { ...this.config, ...config };
-    this.render();
+    this.reset();
   }
 
   /** Clear the conversation and show the greeting again. */
@@ -107,7 +113,7 @@ export class ChatWidget {
     this.conversationId = null;
     if (this.persist) {
       try {
-        this.doc.defaultView?.sessionStorage.removeItem(CONVERSATION_STORAGE_KEY);
+        this.doc.defaultView?.sessionStorage.removeItem(this.conversationStorageKey());
       } catch {
         // storage unavailable: nothing to clear
       }
@@ -117,6 +123,7 @@ export class ChatWidget {
 
   destroy(): void {
     this.generation += 1;
+    this.cancelActiveTurn();
     this.host.remove();
   }
 
@@ -139,6 +146,11 @@ export class ChatWidget {
     await this.submit();
   }
 
+  /** Open the floating chat from a host control. */
+  openPanel(): void {
+    if (this.panel?.isConnected) this.setOpen(true);
+  }
+
   get isBusy(): boolean {
     return this.busy;
   }
@@ -148,16 +160,23 @@ export class ChatWidget {
 
   private render(): void {
     this.generation += 1;
+    this.cancelActiveTurn();
     this.busy = false;
+    this.remainingStarters = this.config.starterQuestions.map((question) => question.trim()).filter(Boolean);
     this.t = createTranslator(resolveLocale(this.config.locale));
     this.shadow.replaceChildren();
     this.build();
     this.applyTheme();
   }
 
+  private conversationStorageKey(): string {
+    const scope = [this.options.apiUrl.replace(/\/+$/, ""), this.options.projectId];
+    return `${CONVERSATION_STORAGE_KEY}:${JSON.stringify(scope)}`;
+  }
+
   private readStoredConversation(): string | null {
     try {
-      return this.doc.defaultView?.sessionStorage.getItem(CONVERSATION_STORAGE_KEY) ?? null;
+      return this.doc.defaultView?.sessionStorage.getItem(this.conversationStorageKey()) ?? null;
     } catch {
       return null;
     }
@@ -166,7 +185,7 @@ export class ChatWidget {
   private storeConversation(id: string): void {
     this.conversationId = id;
     try {
-      this.doc.defaultView?.sessionStorage.setItem(CONVERSATION_STORAGE_KEY, id);
+      this.doc.defaultView?.sessionStorage.setItem(this.conversationStorageKey(), id);
     } catch {
       return;
     }
@@ -208,11 +227,13 @@ export class ChatWidget {
     this.status.setAttribute("aria-live", "polite");
     this.panel.appendChild(this.status);
 
-    this.tray = this.el("div", "tray");
-    this.panel.appendChild(this.tray);
-
-    this.panel.appendChild(this.buildComposer());
-    this.panel.appendChild(this.buildBranding());
+    const footer = this.el("div", "composer-footer");
+    const suggestions = this.el("div", "suggestions");
+    this.starterTray = this.el("div", "tray");
+    this.clarificationTray = this.el("div", "tray");
+    suggestions.append(this.starterTray, this.clarificationTray);
+    footer.append(suggestions, this.buildComposer(), this.buildBranding());
+    this.panel.appendChild(footer);
 
     this.launcher = this.doc.createElement("button");
     this.launcher.className = "launcher";
@@ -313,14 +334,17 @@ export class ChatWidget {
     row.appendChild(bubble);
     this.log.appendChild(row);
 
-    this.showSuggestions(this.config.starterQuestions, "startersLabel");
+    this.showSuggestions(this.remainingStarters, "starter");
   }
 
-  private showSuggestions(items: string[], label: MessageKey): void {
-    this.tray.replaceChildren();
-    this.tray.removeAttribute("aria-label");
+  private showSuggestions(items: string[], source: SuggestionSource): void {
+    const tray = source === "starter" ? this.starterTray : this.clarificationTray;
+    tray.replaceChildren();
+    tray.removeAttribute("aria-label");
+    tray.removeAttribute("role");
     if (items.length === 0) return;
-    this.tray.setAttribute("aria-label", this.t(label));
+    tray.setAttribute("role", "group");
+    tray.setAttribute("aria-label", this.t(source === "starter" ? "startersLabel" : "quickRepliesLabel"));
     items.forEach((text, index) => {
       const chip = this.doc.createElement("button");
       chip.className = "starter";
@@ -328,11 +352,10 @@ export class ChatWidget {
       chip.style.setProperty("--i", String(index));
       chip.textContent = text;
       chip.addEventListener("click", () => {
-        if (this.busy) return;
-        this.input.value = text;
-        void this.submit();
+        this.input.focus();
+        void this.send(text, source);
       });
-      this.tray.appendChild(chip);
+      tray.appendChild(chip);
     });
   }
 
@@ -426,6 +449,9 @@ export class ChatWidget {
   private setBusy(busy: boolean): void {
     this.busy = busy;
     this.status.textContent = busy ? this.t("thinking") : "";
+    for (const tray of [this.starterTray, this.clarificationTray]) {
+      for (const button of tray.querySelectorAll("button")) button.disabled = busy;
+    }
     this.syncComposer();
   }
 
@@ -508,7 +534,7 @@ export class ChatWidget {
 
   private async drainStages(turn: Turn): Promise<void> {
     turn.stepping = true;
-    while (turn.queue.length > 0) {
+    while (this.activeTurn === turn && turn.queue.length > 0) {
       const stage = turn.queue.shift() as Stage;
       this.ensureThought(turn);
       if (turn.lastStep) turn.lastStep.setAttribute("data-state", "done");
@@ -586,7 +612,7 @@ export class ChatWidget {
   }
 
   private reveal(turn: Turn): void {
-    if (turn.stepping || turn.revealTimer || turn.finished) return;
+    if (this.activeTurn !== turn || turn.stepping || turn.revealTimer) return;
     if (turn.received.length === 0) {
       if (turn.streamDone) this.finish(turn);
       return;
@@ -602,6 +628,7 @@ export class ChatWidget {
 
     const tick = (): void => {
       turn.revealTimer = 0;
+      if (this.activeTurn !== turn) return;
       const backlog = turn.received.length - turn.shown;
       if (backlog <= 0) {
         if (turn.streamDone) this.finish(turn);
@@ -618,8 +645,8 @@ export class ChatWidget {
   }
 
   private finish(turn: Turn): void {
-    if (turn.finished) return;
-    turn.finished = true;
+    if (this.activeTurn !== turn) return;
+    this.activeTurn = null;
     this.clearTyping(turn);
     this.settleThought(turn);
     if (turn.container && turn.bubble) {
@@ -628,16 +655,37 @@ export class ChatWidget {
       if (turn.done) this.renderConfidence(turn.container, turn.done);
       if (turn.messageId) this.renderFeedback(turn.container, turn.messageId);
     }
-    if (turn.quickReplies.length > 0) this.showSuggestions(turn.quickReplies, "quickRepliesLabel");
+    const hasReply = Boolean(turn.received.trim());
+    if (hasReply && turn.source !== "clarification") {
+      this.remainingStarters = turn.source === "typed"
+        ? []
+        : this.remainingStarters.filter((question) => question !== turn.question);
+      this.showSuggestions(this.remainingStarters, "starter");
+    }
+    this.showSuggestions(turn.quickReplies, "clarification");
     this.setPresence("presenceOnline");
     this.setBusy(false);
     this.scroll();
+    if (hasReply && turn.done && !this.options.transport) {
+      this.host.dispatchEvent(new CustomEvent("embaid:answer-completed", {
+        bubbles: true,
+        detail: { projectId: this.options.projectId },
+      }));
+    }
+  }
+
+  private cancelActiveTurn(): void {
+    const turn = this.activeTurn;
+    if (!turn) return;
+    this.activeTurn = null;
+    turn.controller.abort();
+    this.doc.defaultView?.clearTimeout(turn.revealTimer);
+    this.clearTyping(turn);
   }
 
   private fail(turn: Turn): void {
-    turn.finished = true;
-    this.doc.defaultView?.clearTimeout(turn.revealTimer);
-    this.clearTyping(turn);
+    if (this.activeTurn !== turn) return;
+    this.cancelActiveTurn();
     this.settleThought(turn);
     const row = turn.container ?? this.messageRow("assistant");
     const bubble = turn.bubble ?? this.el("div", "bubble");
@@ -651,11 +699,12 @@ export class ChatWidget {
     retry.type = "button";
     retry.textContent = this.t("retry");
     retry.addEventListener("click", () => {
+      if (this.busy) return;
       row.remove();
       turn.thought?.remove();
       turn.userRow.remove();
-      this.input.value = turn.question;
-      void this.submit();
+      this.input.focus();
+      void this.send(turn.question, turn.source);
     });
     row.appendChild(retry);
     this.setPresence("presenceOnline");
@@ -738,12 +787,12 @@ export class ChatWidget {
   // ---------- send ----------
 
   async submit(): Promise<void> {
-    const message = this.input.value.trim();
-    if (!message || this.busy) return;
+    await this.send(this.input.value.trim(), "typed");
+  }
 
-    this.input.value = "";
-    this.showSuggestions([], "startersLabel");
-    const generation = this.generation;
+  private async send(message: string, source: QuestionSource): Promise<void> {
+    if (!message || this.busy) return;
+    if (source === "typed" && this.input.value.trim() === message) this.input.value = "";
 
     const userRow = this.messageRow("user");
     const bubble = this.el("div", "bubble");
@@ -755,6 +804,8 @@ export class ChatWidget {
 
     const turn: Turn = {
       question: message,
+      source,
+      controller: new AbortController(),
       userRow,
       startedAt: performance.now(),
       typing: null,
@@ -772,15 +823,15 @@ export class ChatWidget {
       shown: 0,
       revealTimer: 0,
       streamDone: false,
-      finished: false,
       citations: [],
       messageId: null,
       done: null,
       quickReplies: [],
     };
 
+    this.activeTurn = turn;
     turn.typingTimer = this.later(() => {
-      if (turn.thought || turn.container || turn.finished) return;
+      if (this.activeTurn !== turn || turn.thought || turn.container) return;
       const typing = this.el("div", "typing");
       typing.setAttribute("aria-hidden", "true");
       typing.append(this.el("i", ""), this.el("i", ""), this.el("i", ""));
@@ -790,46 +841,52 @@ export class ChatWidget {
       this.scroll();
     }, TYPING_DELAY_MS);
 
-    const transport: Transport =
-      this.options.transport ?? ((text, id, handlers) => this.api.stream(text, id, handlers));
-    // Ignore a reply that finishes after the widget was re-rendered or reset.
+    const transport: Transport = this.options.transport
+      ?? ((text, id, handlers) => this.api.stream(text, id, handlers, turn.controller.signal));
     const live = <A extends unknown[]>(fn: (...args: A) => void) => (...args: A): void => {
-      if (generation === this.generation) fn(...args);
+      if (this.activeTurn === turn && !turn.streamDone) fn(...args);
     };
-    await transport(message, this.conversationId, {
-      onConversation: live((conversationId, messageId) => {
-        if (this.persist) this.storeConversation(conversationId);
-        else this.conversationId = conversationId;
-        turn.messageId = messageId;
-        const receipt = this.el("div", "receipt");
-        receipt.textContent = this.t("received");
-        userRow.appendChild(receipt);
-      }),
-      onStatus: live((stage, detail) => {
-        if (stage) this.pushStage(turn, { name: stage, detail });
-      }),
-      onToken: live((text) => {
-        turn.received += text;
-        this.reveal(turn);
-      }),
-      onCitations: live((citations) => {
-        turn.citations = citations;
-      }),
-      onQuickReplies: live((items) => {
-        turn.quickReplies = items;
-      }),
-      onDone: live((info) => {
-        turn.done = info;
-        turn.streamDone = true;
-        this.reveal(turn);
-      }),
-      onError: live(() => this.fail(turn)),
-    });
+    try {
+      await transport(message, this.conversationId, {
+        onConversation: live((conversationId, messageId) => {
+          if (this.persist) this.storeConversation(conversationId);
+          else this.conversationId = conversationId;
+          turn.messageId = messageId;
+          const receipt = this.el("div", "receipt");
+          receipt.textContent = this.t("received");
+          userRow.appendChild(receipt);
+        }),
+        onStatus: live((stage, detail) => {
+          if (stage) this.pushStage(turn, { name: stage, detail });
+        }),
+        onToken: live((text) => {
+          turn.received += text;
+          this.reveal(turn);
+        }),
+        onCitations: live((citations) => {
+          turn.citations = citations;
+        }),
+        onQuickReplies: live((items) => {
+          turn.quickReplies = items;
+        }),
+        onDone: live((info) => {
+          turn.done = info;
+          turn.streamDone = true;
+          this.reveal(turn);
+        }),
+        onError: live(() => this.fail(turn)),
+      });
+    } catch {
+      if (!turn.streamDone) this.fail(turn);
+    }
 
-    if (generation !== this.generation) return;
-    if (!turn.streamDone && !turn.finished) {
+    if (this.activeTurn !== turn || turn.streamDone) return;
+    if (this.options.transport && turn.received.trim()) {
+      // Embedded previews may provide text-only transports without a terminal event.
       turn.streamDone = true;
       this.reveal(turn);
+    } else {
+      this.fail(turn);
     }
   }
 }
