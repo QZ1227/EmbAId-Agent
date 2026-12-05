@@ -8,6 +8,12 @@ The current diagnostic profile is macOS Apple Silicon, Local deployment, and Oll
 platforms are detected as outside the supported scope; CI tests on Windows and Linux validate
 platform-independent code only and do not claim support there. Python 3.13 or newer is required.
 
+Platform identification follows the `PlatformAdapter` contract in `setup_cli/core/interfaces.py`.
+The current selector uses the Darwin adapter on macOS and an explicit unsupported-platform adapter
+elsewhere. Adding a platform profile requires an adapter under `setup_cli/platforms/` and an update
+to `setup_cli/platforms/__init__.py`; this extension point does not itself provide Windows, Linux,
+or macOS Intel support. Tool commands and environment paths still need platform-specific validation.
+
 Prepare this standalone environment once from the repository root. It does not use the API virtual
 environment:
 
@@ -119,6 +125,11 @@ scope.
 
 目前診斷設定為 macOS Apple Silicon、本機部署與 Ollama。其他平台會被辨識為尚未支援；CI
 在 Windows 與 Linux 執行測試只驗證可攜的程式邏輯，不代表完整平台支援。需要 Python 3.13 以上。
+
+平台辨識使用 `setup_cli/core/interfaces.py` 中的 `PlatformAdapter` 契約。目前選擇器在 macOS
+使用 Darwin adapter，其他系統則使用明確標示不支援的平台 adapter。新增平台設定時，需在
+`setup_cli/platforms/` 新增 adapter，並更新 `setup_cli/platforms/__init__.py` 的選擇器；這個擴充點
+本身不代表已支援 Windows、Linux 或 macOS Intel。工具命令與環境路徑仍需逐平台驗證。
 
 在 repository 根目錄建立獨立的 Doctor 環境；它不會使用 API 虛擬環境：
 

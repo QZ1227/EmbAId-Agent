@@ -28,7 +28,9 @@ from setup_cli.deployments.local import (
     read_env,
 )
 from setup_cli.doctor import main
-from setup_cli.platforms import darwin
+from setup_cli.platforms import darwin, get_platform_adapter
+from setup_cli.platforms.darwin import DarwinPlatformAdapter
+from setup_cli.platforms.unsupported import UnsupportedPlatformAdapter
 from setup_cli.providers.ollama import (
     canonical_model_name,
     check_model,
@@ -84,6 +86,30 @@ class PlatformTests(unittest.TestCase):
     @patch.object(darwin.platform, "machine", return_value="arm64")
     def test_apple_silicon_is_supported(self, *_):
         self.assertIs(darwin.identify()[0]["supported"], True)
+
+    @patch.object(darwin.platform, "system", return_value="Darwin")
+    @patch.object(darwin.platform, "machine", return_value="arm64")
+    def test_darwin_adapter_reports_supported_apple_silicon(self, *_):
+        info, check = DarwinPlatformAdapter().identify()
+        self.assertIs(info["supported"], True)
+        self.assertEqual(check.check_id, "platform.support")
+        self.assertEqual(check.status, Status.PASS)
+
+    def test_platform_selection_uses_explicit_unsupported_adapter(self):
+        adapter = get_platform_adapter("Windows")
+        self.assertIsInstance(adapter, UnsupportedPlatformAdapter)
+        with patch(
+            "setup_cli.platforms.unsupported.platform.system",
+            return_value="Windows",
+        ):
+            info, check = adapter.identify()
+        self.assertEqual(info["operating_system"], "Windows")
+        self.assertIs(info["supported"], False)
+        self.assertEqual(check.status, Status.WARNING)
+        self.assertEqual(DoctorReport(info, [check]).exit_code, 3)
+
+    def test_platform_selection_uses_darwin_adapter(self):
+        self.assertIsInstance(get_platform_adapter("Darwin"), DarwinPlatformAdapter)
 
 
 class CommandTests(unittest.TestCase):
@@ -381,6 +407,73 @@ class DependencyTests(unittest.TestCase):
     def test_local_deployment_accepts_provider_injection(self):
         provider = object()
         self.assertIs(LocalDeployment(provider).provider, provider)
+
+    def test_local_deployment_uses_injected_platform_adapter(self):
+        platform_check = CheckResult(
+            "platform.support", "platform", Status.PASS, "Injected platform"
+        )
+        platform_adapter = MagicMock()
+        platform_adapter.identify.return_value = (
+            {"operating_system": "SyntheticOS", "supported": True},
+            platform_check,
+        )
+        provider = MagicMock()
+        ordinary_check = CheckResult("ok", "test", Status.PASS, "ok")
+        config_status = CheckResult(
+            "config.env", "configuration", Status.WARNING, "missing", required=False
+        )
+        config_checks = [
+            CheckResult("config.required", "configuration", Status.PASS, "ok"),
+            CheckResult("config.provider", "configuration", Status.WARNING, "outside"),
+        ]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "package.json").write_text(
+                '{"packageManager":"pnpm@10.33.0","engines":{"node":">=20"}}',
+                encoding="utf-8",
+            )
+            (root / "apps/api").mkdir(parents=True)
+            (root / "apps/api/pyproject.toml").write_text(
+                '[project]\nrequires-python = ">=3.13"\n', encoding="utf-8"
+            )
+            with (
+                patch("setup_cli.deployments.local._tool", return_value=ordinary_check),
+                patch(
+                    "setup_cli.deployments.local._frontend_dependencies",
+                    return_value=ordinary_check,
+                ),
+                patch(
+                    "setup_cli.deployments.local._api_dependencies",
+                    return_value=ordinary_check,
+                ),
+                patch(
+                    "setup_cli.deployments.local._config_check",
+                    return_value=(config_status, config_checks, {}),
+                ),
+                patch(
+                    "setup_cli.deployments.local._service",
+                    return_value=ordinary_check,
+                ),
+                patch(
+                    "setup_cli.platforms.darwin.identify",
+                    side_effect=AssertionError("Darwin implementation was called"),
+                ),
+            ):
+                info, checks = LocalDeployment(provider, platform_adapter).diagnose(root)
+
+        platform_adapter.identify.assert_called_once_with()
+        self.assertEqual(info["operating_system"], "SyntheticOS")
+        self.assertIn(platform_check, checks)
+
+    def test_local_deployment_selects_default_platform_adapter(self):
+        with patch(
+            "setup_cli.deployments.local.get_platform_adapter",
+            return_value=object(),
+        ) as select_adapter:
+            deployment = LocalDeployment()
+        select_adapter.assert_called_once_with()
+        self.assertIs(deployment.platform_adapter, select_adapter.return_value)
 
     def test_frontend_dependency_probe_states(self):
         from setup_cli.core.commands import CommandResult
@@ -685,6 +778,19 @@ class OutputAndExitTests(unittest.TestCase):
         with patch("sys.stdout", output):
             self.assertEqual(main(["--format", "json"]), 2)
         self.assertNotIn("sensitive", output.getvalue())
+
+    def test_cli_default_invocation_keeps_repository_root_and_text_output(self):
+        doctor_module = sys.modules["setup_cli.doctor"]
+        expected_root = Path(doctor_module.__file__).resolve().parents[3]
+        with (
+            patch(
+                "setup_cli.doctor.LocalDeployment.diagnose", return_value=({}, [])
+            ) as diagnose,
+            patch("setup_cli.ui.terminal.render_terminal") as render,
+        ):
+            self.assertEqual(main([]), 0)
+        diagnose.assert_called_once_with(expected_root)
+        render.assert_called_once()
 
 
 if __name__ == "__main__":

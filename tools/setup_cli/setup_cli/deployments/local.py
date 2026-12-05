@@ -7,9 +7,10 @@ from pathlib import Path
 
 from setup_cli.core.commands import run_command
 from setup_cli.core.http import open_without_redirect, validate_loopback_http_url
-from setup_cli.core.interfaces import ProviderAdapter
+from setup_cli.core.interfaces import PlatformAdapter, ProviderAdapter
 from setup_cli.core.models import CheckResult, Status
 from setup_cli.core.versions import at_least, is_prerelease, parse_version
+from setup_cli.platforms import get_platform_adapter
 from setup_cli.providers.ollama import OllamaProvider
 
 
@@ -532,12 +533,13 @@ def _service(check_id: str, url: str, required: bool) -> CheckResult:
 
 
 def run_diagnostics(
-    root: Path, provider: ProviderAdapter | None = None
+    root: Path,
+    provider: ProviderAdapter | None = None,
+    platform_adapter: PlatformAdapter | None = None,
 ) -> tuple[dict[str, str | bool], list[CheckResult]]:
-    from setup_cli.platforms.darwin import identify
-
     provider = provider or OllamaProvider()
-    platform_info, platform_check = identify()
+    platform_adapter = platform_adapter or get_platform_adapter()
+    platform_info, platform_check = platform_adapter.identify()
     checks = [platform_check]
     package = json.loads((root / "package.json").read_text(encoding="utf-8"))
     node_min = package.get("engines", {}).get("node", ">=20").lstrip(">= ")
@@ -673,8 +675,13 @@ class LocalDeployment:
 
     name = "local"
 
-    def __init__(self, provider: ProviderAdapter | None = None) -> None:
+    def __init__(
+        self,
+        provider: ProviderAdapter | None = None,
+        platform_adapter: PlatformAdapter | None = None,
+    ) -> None:
         self.provider = provider or OllamaProvider()
+        self.platform_adapter = platform_adapter or get_platform_adapter()
 
     def diagnose(self, root: Path) -> tuple[dict[str, str | bool], list[CheckResult]]:
-        return run_diagnostics(root, self.provider)
+        return run_diagnostics(root, self.provider, self.platform_adapter)

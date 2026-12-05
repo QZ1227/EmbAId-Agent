@@ -18,6 +18,14 @@ class ProviderAdapter(Protocol):
     ) -> CheckResult: ...
 
 
+class PlatformAdapter(Protocol):
+    """Identifies the host and reports whether this diagnostic supports it."""
+
+    name: str
+
+    def identify(self) -> tuple[dict[str, str | bool], CheckResult]: ...
+
+
 class DeploymentAdapter(Protocol):
     """A deployment profile gathers checks without owning their presentation."""
 
