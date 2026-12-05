@@ -11,8 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import get_settings
 from ..db.models import FlaggedQuestion, Project
 from ..search.base import SearchBackend
-from . import cache
-from .prompt import build_citations, build_messages, resolve_locale
+from .prompt import build_citations, build_messages, resolve_reply_locale
 from .rerank import rerank
 from .retriever import Retriever
 from .rewrite import rewrite_query
@@ -63,15 +62,10 @@ class PreparedAnswer:
     messages: list[BaseMessage] | None = None
     answer: str | None = None
     confidence: float = 0.0
-    question_embedding: list[float] | None = None
 
     @property
     def needs_model(self) -> bool:
         return self.messages is not None
-
-    @property
-    def cacheable(self) -> bool:
-        return self.needs_model and not self.trace.cache_hit and self.trace.answered
 
 
 async def flag_question(session: AsyncSession, project: Project, question: str) -> FlaggedQuestion:
@@ -105,42 +99,21 @@ async def prepare(
     history: Sequence[ChatTurn] = (),
     locale: str | None = None,
     on_stage: StageCallback | None = None,
+    *,
+    conversation_locale: str | None = None,
 ) -> PreparedAnswer:
     async def stage(name: str, **detail: object) -> None:
         if on_stage is not None:
             await on_stage(name, detail)
 
     settings = get_settings()
-    resolved_locale = resolve_locale(project, locale)
+    resolved_locale = resolve_reply_locale(project, question, locale, conversation_locale)
     trace = RetrievalTrace(
         original_query=question,
         confidence_threshold=project.confidence_threshold,
     )
 
     await stage("understand")
-    question_embedding: list[float] | None = None
-    if settings.semantic_cache_enabled:
-        question_embedding = await runtime.embeddings.aembed_query(question)
-        cached = await cache.lookup(
-            session,
-            project,
-            runtime.search,
-            runtime.embeddings,
-            question,
-            trace,
-            embedding=question_embedding,
-        )
-        if cached is not None:
-            answer, citations = cached
-            await stage("cache_hit", sources=len(citations))
-            return PreparedAnswer(
-                trace=trace,
-                locale=resolved_locale,
-                citations=citations,
-                answer=answer,
-                question_embedding=question_embedding,
-            )
-
     started = time.perf_counter()
     rewritten = await rewrite_query(runtime.chat_model, question, history)
     trace.timings_ms["rewrite"] = elapsed_ms(started)
@@ -154,11 +127,7 @@ async def prepare(
         runtime.embeddings,
         candidates=settings.retrieval_candidates,
     )
-    chunks = await retriever.retrieve(
-        rewritten,
-        trace,
-        embedding=question_embedding if rewritten == question else None,
-    )
+    chunks = await retriever.retrieve(rewritten, trace)
 
     await stage("rerank", candidates=len(chunks))
     chunks = await rerank(
@@ -188,7 +157,6 @@ async def prepare(
             chunks=chunks,
             answer=refusal_text(resolved_locale),
             confidence=confidence,
-            question_embedding=question_embedding,
         )
 
     await stage("compose", sources=len(chunks), confidence=round(confidence, 2))
@@ -199,7 +167,6 @@ async def prepare(
         citations=build_citations(chunks),
         messages=build_messages(project, chunks, question, history, resolved_locale),
         confidence=confidence,
-        question_embedding=question_embedding,
     )
 
 

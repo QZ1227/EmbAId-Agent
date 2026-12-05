@@ -25,14 +25,10 @@ class PostgresBackend:
         self,
         engine: AsyncEngine | None = None,
         dimensions: int | None = None,
-        cache_threshold: float | None = None,
     ) -> None:
         settings = get_settings()
         self._engine = engine
         self._dim = int(dimensions if dimensions is not None else settings.embedding_dimensions)
-        self._threshold = (
-            settings.semantic_cache_threshold if cache_threshold is None else cache_threshold
-        )
 
     @property
     def engine(self) -> AsyncEngine:
@@ -63,21 +59,12 @@ class PostgresBackend:
             f" ON {_CHUNK_TABLE} (project_id, document_id)",
             f"CREATE INDEX IF NOT EXISTS {_CHUNK_TABLE}_tsv_idx"
             f" ON {_CHUNK_TABLE} USING gin (tokens_tsv)",
-            f"""
-            CREATE TABLE IF NOT EXISTS {_CACHE_TABLE} (
-                entry_id text PRIMARY KEY,
-                project_id text NOT NULL,
-                embedding vector({self._dim}) NOT NULL
-            )
-            """,
-            f"CREATE INDEX IF NOT EXISTS {_CACHE_TABLE}_project_idx ON {_CACHE_TABLE} (project_id)",
         ]
         async with self.engine.begin() as conn:
             for statement in statements:
                 await conn.execute(text(statement))
 
         await self._ensure_vector_index(f"{_CHUNK_TABLE}_embedding_idx", _CHUNK_TABLE)
-        await self._ensure_vector_index(f"{_CACHE_TABLE}_embedding_idx", _CACHE_TABLE)
 
     async def _ensure_vector_index(self, name: str, table: str) -> None:
         for method in ("hnsw", "ivfflat"):
@@ -139,9 +126,14 @@ class PostgresBackend:
 
     async def delete_project(self, project_id: str) -> None:
         async with self.engine.begin() as conn:
-            for table in (_CHUNK_TABLE, _CACHE_TABLE):
+            await conn.execute(
+                text(f"DELETE FROM {_CHUNK_TABLE} WHERE project_id = :project_id"),
+                {"project_id": project_id},
+            )
+            # Existing deployments may still have the retired answer cache table.
+            if await conn.scalar(text("SELECT to_regclass(:name)"), {"name": _CACHE_TABLE}):
                 await conn.execute(
-                    text(f"DELETE FROM {table} WHERE project_id = :project_id"),
+                    text(f"DELETE FROM {_CACHE_TABLE} WHERE project_id = :project_id"),
                     {"project_id": project_id},
                 )
 
@@ -189,46 +181,3 @@ class PostgresBackend:
             SearchHit(chunk_id=row[0], document_id=row[1], score=float(row[2]), rank=rank)
             for rank, row in enumerate(rows, start=1)
         ]
-
-    async def cache_upsert(self, project_id: str, entry_id: str, embedding: list[float]) -> None:
-        async with self.engine.begin() as conn:
-            await conn.execute(
-                text(
-                    f"INSERT INTO {_CACHE_TABLE} (entry_id, project_id, embedding)"
-                    " VALUES (:entry_id, :project_id, CAST(:embedding AS vector))"
-                    " ON CONFLICT (entry_id) DO UPDATE SET"
-                    " project_id = EXCLUDED.project_id, embedding = EXCLUDED.embedding"
-                ),
-                {
-                    "entry_id": entry_id,
-                    "project_id": project_id,
-                    "embedding": _vector_literal(embedding),
-                },
-            )
-
-    async def cache_lookup(
-        self, project_id: str, embedding: list[float]
-    ) -> tuple[str, float] | None:
-        async with self.engine.connect() as conn:
-            result = await conn.execute(
-                text(
-                    "SELECT entry_id, 1 - (embedding <=> CAST(:embedding AS vector)) AS similarity"
-                    f" FROM {_CACHE_TABLE} WHERE project_id = :project_id"
-                    " ORDER BY embedding <=> CAST(:embedding AS vector) LIMIT 1"
-                ),
-                {"embedding": _vector_literal(embedding), "project_id": project_id},
-            )
-            row = result.first()
-        if row is None:
-            return None
-        similarity = float(row[1])
-        if similarity < self._threshold:
-            return None
-        return str(row[0]), similarity
-
-    async def cache_clear(self, project_id: str) -> None:
-        async with self.engine.begin() as conn:
-            await conn.execute(
-                text(f"DELETE FROM {_CACHE_TABLE} WHERE project_id = :project_id"),
-                {"project_id": project_id},
-            )

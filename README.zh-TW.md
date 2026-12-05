@@ -62,7 +62,7 @@ EmbAId Agent 把你自己的內容變成一個住在你網站上的 AI Agent。�
 它會把內容切塊、嵌入，寫進一個由你掌控的向量資料庫。訪客提問時，Agent 會依序處理：理解並改寫問題、
 執行混合檢索、重新排序證據、判斷證據是否足夠，然後才依據證據寫出回答，逐字串流並附上來源段落。
 
-目前實作沿用預先定義的檢索流程，並可使用語意回答快取。系統根據分數門檻決定生成回答或婉拒。
+每個新問題都依照預先定義的檢索流程取證。系統根據分數門檻決定生成回答或婉拒。
 模型自主選擇工具、追問澄清與多輪檢索仍在規劃中，詳見[研發路線](#研發路線agentic-檢索)。
 
 系統會即時回報「搜尋知識庫」與「比對候選段落」等執行進度，這些是處理階段事件，不是模型的內部思考。
@@ -215,7 +215,6 @@ sequenceDiagram
 | 階段 | 何時送出 | 附帶欄位 |
 | --- | --- | --- |
 | `understand` | Agent 開始處理問題 | — |
-| `cache_hit` | 之前已回答過幾乎相同的問題 | `sources` |
 | `search` | 改寫後的查詢送入混合檢索 | `query` |
 | `rerank` | 融合後的候選段落正在重新排序 | `candidates` |
 | `compose` | 證據通過門檻，正在撰寫回答 | `sources`、`confidence` |
@@ -263,9 +262,9 @@ Widget 會把這些事件轉成即時的「思考中」面板：每個階段以�
 
 ### 2. 理解問題
 
-追問通常無法單獨回答（例如「那信用卡呢？」）。有對話歷史時，Agent 會請聊天模型把最新的問題改寫成可以
-獨立理解的查詢，依最近幾輪對話補齊代名詞與省略的部分。實際拿去檢索的是改寫後的查詢，原始與改寫兩個版本
-都會保留在軌跡中。沒有歷史的第一個問題會跳過這一步。
+當提問指涉前文，例如「那信用卡呢？」，Agent 會依最近幾輪對話補齊代名詞與省略的部分。
+可以單獨理解的問題會直接進入檢索。原始問題與實際用於檢索的查詢都會保留在軌跡中。
+最新提問明確使用中文、英文或日文時，預設以該語言回覆。API 可指定回覆語言，難以判斷時則沿用對話或專案設定。
 
 ### 3. 混合檢索
 
@@ -322,12 +321,6 @@ confidence ≥ 專案的 confidence_threshold → 回答
 
 Prompt 包含人格與 System Prompt、編號的段落，以及「只能依據這些段落作答並以編號引用」的指示。Token 透過
 SSE 串流，引用會對應回文件標題與網址。完成後，訊息與其軌跡會被保存。
-
-### 9. 語意快取
-
-在上述所有步驟之前，問題的向量會先與同專案中已回答過的問題比對。cosine 相似度 ≥
-`SEMANTIC_CACHE_THRESHOLD` 時，直接回傳快取的回答與當時的引用，訪客看到的會是 `cache_hit` 步驟，
-而不是搜尋。
 
 **知識缺口變成內容待辦。** 未通過門檻的問題會正規化並記錄出現次數，在儀表板依實際需求排序。模型可以草擬
 回答給人審核，核准後的回答會直接寫回知識庫並建立索引。這個佇列會明確告訴你下一份該寫的文件是什麼。
@@ -406,7 +399,6 @@ flowchart LR
 - 正規化的 Reciprocal Rank Fusion
 - 可選的 Cross-encoder 重排序
 - 在信心門檻前套用可信度加權與過期懲罰
-- 以 cosine 相似度門檻判斷的語意快取
 - 引用對應回文件標題與網址
 - 每個專案各自的信心門檻，以訪客語言婉拒
 - 中文感知的文字處理（jieba 斷詞、OpenCC 簡繁正規化）
@@ -429,7 +421,7 @@ flowchart LR
 - ⌘K 指令面板，快速前往頁面、執行動作與切換專案
 - 每則訊息保存檢索軌跡，可在儀表板檢視
 - 附「與上期比較」的數據分析：對話與訊息量、每日已回答與婉拒、對照專案門檻的信心分布、對話來源、滿意度、
-  快取命中率、過期文件、Token 用量，每張圖都能切換成資料表
+  過期文件、Token 用量，每張圖都能切換成資料表
 - 知識缺口佇列，含出現次數、LLM 草擬回答，以及一鍵寫回知識庫
 - 訊息層級的讚與倒讚回饋
 - 對話瀏覽與匯出
@@ -503,7 +495,7 @@ EmbAId-Agent/
 │   │   │   ├── config.py        以環境變數為基礎的設定
 │   │   │   ├── db/              SQLAlchemy 模型、async session、ID 工具
 │   │   │   ├── search/          後端介面 + sqlite_faiss、postgres、factory
-│   │   │   ├── rag/             pipeline、retriever、rerank、rewrite、cache、prompt
+│   │   │   ├── rag/             pipeline、retriever、rerank、rewrite、prompt
 │   │   │   ├── ingestion/       loaders、web crawl、connectors、chunking、contextual、jobs
 │   │   │   ├── providers/       聊天與嵌入模型供應商註冊
 │   │   │   ├── security/        argon2、JWT、API 金鑰雜湊、HMAC 簽章
@@ -750,7 +742,7 @@ LANDING_DASHBOARD_URL=https://app.example.com node apps/landing/build.mjs
 使用 Azure 時，模型名稱要填你在 Azure 建立的**部署名稱**，不是模型本身的名稱。
 
 **更換向量模型**後，既有的向量就不能用了，之後要在儀表板對每個專案重新索引。使用 Postgres 後端時，向量欄位的
-長度是固定的，還要先刪除一次搜尋用的表格（`DROP TABLE search_chunks, search_cache;`），API 重新啟動時會用新的長度
+長度是固定的，還要先刪除一次搜尋用的表格（`DROP TABLE search_chunks;`），API 重新啟動時會用新的長度
 重建。
 
 ### 儲存與背景工作
@@ -780,8 +772,6 @@ LANDING_DASHBOARD_URL=https://app.example.com node apps/landing/build.mjs
 | `RERANK_MODEL` | 重排序使用的 Cross-encoder（預設為多語模型）。 |
 | `RERANK_PROVIDER` | `local`（上面的 Cross-encoder），或用 `cohere`／`jina` 的託管重排序 API，搭配 `COHERE_API_KEY`／`JINA_API_KEY`。託管版不用額外安裝，但每次提問的候選段落都會送到該服務。 |
 | `RERANK_API_MODEL` | 託管重排序使用的模型，預設為 `rerank-v3.5`（Cohere）或 `jina-reranker-v2-base-multilingual`（Jina）。 |
-| `SEMANTIC_CACHE_ENABLED` | 幾乎相同的問題直接重用答案。 |
-| `SEMANTIC_CACHE_THRESHOLD` | 命中快取所需的餘弦相似度。 |
 | `CONTEXTUAL_EMBEDDING_ENABLED` | 建立索引時由 LLM 為每段寫一句定位說明。檢索更準，但每段都要呼叫一次模型。 |
 | `DOCUMENT_STALENESS_DAYS` | 文件超過多久視為過時並降低權重。 |
 
@@ -988,11 +978,11 @@ SDK 提供 ESM、CJS 與型別宣告，沒有執行期相依。
 ## 可觀測性
 
 **檢索軌跡。** 每則回答都會保存改寫後的查詢、各後端的命中與排名和分數、融合與加權後的分數、對照門檻的最終
-信心、Agent 是否作答，以及各階段耗時（快取查詢、改寫、嵌入、搜尋、融合、重排序、載入、生成）。儀表板會以
+信心、Agent 是否作答，以及各階段耗時（改寫、嵌入、搜尋、融合、重排序、載入、生成）。儀表板會以
 軌跡檢視器呈現，所以「它為什麼這樣回答」會有具體的答案。
 
 **數據分析。** 對話與訊息量、每日已回答與婉拒、信心分布與專案門檻的對照、對話來源、以讚與倒讚計算的滿意度、
-快取命中率、過期文件數與 Token 用量，每個專案可選擇時間區間，並與上一期比較。
+過期文件數與 Token 用量，每個專案可選擇時間區間，並與上一期比較。
 
 **知識缺口。** 被婉拒的問題會正規化、去重並計數。高頻缺口排在最前面，可以由模型草擬回答給人審核，核准後
 直接寫回知識庫。
