@@ -1,10 +1,13 @@
 "use client";
 
+import { useEffect, useRef } from "react";
 import { IconChat } from "@/components/icons";
 import { useChatWidget } from "@/components/live-widget";
 import { apiBaseUrl } from "@/lib/api/config";
 import { useI18n } from "@/lib/i18n";
 import { useProjectKey } from "@/lib/project-key";
+
+export const OPEN_DASHBOARD_BOT_EVENT = "embaid:open-dashboard-bot";
 
 /**
  * Floating test bot pinned to the dashboard. Once the project is deployed it
@@ -19,10 +22,28 @@ export function DashboardBot({ projectId }: { projectId: string }) {
   const { t } = useI18n();
   const { key } = useProjectKey(projectId, "embed");
 
-  useChatWidget(
+  const openWhenMounted = useRef(false);
+  const widget = useChatWidget(
     key ? { apiKey: key, projectId, apiUrl: apiBaseUrl(), persist: false } : null,
     () => document.body,
+    undefined,
+    (instance) => {
+      if (openWhenMounted.current) {
+        openWhenMounted.current = false;
+        instance.openPanel();
+      }
+    },
   );
+
+  useEffect(() => {
+    if (!key) return;
+    function open() {
+      if (widget.current) widget.current.openPanel();
+      else openWhenMounted.current = true;
+    }
+    window.addEventListener(OPEN_DASHBOARD_BOT_EVENT, open);
+    return () => window.removeEventListener(OPEN_DASHBOARD_BOT_EVENT, open);
+  }, [key, widget]);
 
   if (key) return null;
   return (

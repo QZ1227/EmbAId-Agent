@@ -4,9 +4,14 @@ import { useEffect } from "react";
 
 import { useAuth } from "@/lib/auth/context";
 import { useAsyncData, usePoll } from "@/lib/hooks";
+import { isWidgetCustomized } from "@/lib/widget-config";
 
 /** Fired when something the deploy checklist depends on has changed. */
 export const LAUNCH_CHANGED_EVENT = "embaid:launch-changed";
+
+export function refreshLaunchStatus(projectId: string) {
+  window.dispatchEvent(new CustomEvent(LAUNCH_CHANGED_EVENT, { detail: { projectId } }));
+}
 
 export interface LaunchStatus {
   hasDocuments: boolean;
@@ -25,21 +30,22 @@ export function useLaunchStatus(projectId: string, pollMs?: number) {
   const { api } = useAuth();
 
   const state = useAsyncData<LaunchStatus>(async () => {
+    const answered = { project_id: projectId, completed_only: true, limit: 1 };
     const [documents, ready, config, keys, website, dashboard, sandbox] = await Promise.all([
       api.documents.list(projectId, { limit: 1 }),
       api.documents.list(projectId, { status: "ready", limit: 1 }),
       api.projects.getWidgetConfig(projectId),
       api.apiKeys.list(projectId),
-      api.conversations.list({ project_id: projectId, channel: "widget", is_sandbox: false, limit: 1 }),
-      api.conversations.list({ project_id: projectId, channel: "dashboard", limit: 1 }),
-      api.conversations.list({ project_id: projectId, is_sandbox: true, limit: 1 }),
+      api.conversations.list({ ...answered, channel: "widget", is_sandbox: false }),
+      api.conversations.list({ ...answered, channel: "dashboard" }),
+      api.conversations.list({ ...answered, is_sandbox: true }),
     ]);
     const publishable = keys.filter((k) => k.type === "publishable" && !k.revoked_at);
     return {
       hasDocuments: documents.length > 0,
       indexed: ready.length > 0,
       tested: dashboard.total > 0 || sandbox.total > 0,
-      customized: Boolean(config.greeting || config.bot_name || config.suggested_questions.length),
+      customized: isWidgetCustomized(config),
       hasKey: publishable.length > 0,
       hasOrigins: publishable.some((k) => k.allowed_origins.length > 0),
       live: website.total > 0,
@@ -51,9 +57,17 @@ export function useLaunchStatus(projectId: string, pollMs?: number) {
 
   const { reload } = state;
   useEffect(() => {
-    window.addEventListener(LAUNCH_CHANGED_EVENT, reload);
-    return () => window.removeEventListener(LAUNCH_CHANGED_EVENT, reload);
-  }, [reload]);
+    function refresh(event: Event) {
+      const detail = (event as CustomEvent<{ projectId?: string }>).detail;
+      if (!detail?.projectId || detail.projectId === projectId) reload();
+    }
+    window.addEventListener(LAUNCH_CHANGED_EVENT, refresh);
+    window.addEventListener("embaid:answer-completed", refresh);
+    return () => {
+      window.removeEventListener(LAUNCH_CHANGED_EVENT, refresh);
+      window.removeEventListener("embaid:answer-completed", refresh);
+    };
+  }, [projectId, reload]);
 
   return state;
 }

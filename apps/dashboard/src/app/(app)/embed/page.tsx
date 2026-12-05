@@ -24,6 +24,8 @@ import type { ApiKey, ApiKeyType } from "@/lib/api/types";
 import { useAuth } from "@/lib/auth/context";
 import { errorMessage, useAsyncData, useCopy } from "@/lib/hooks";
 import { useI18n, type TranslateFn } from "@/lib/i18n";
+import { OPEN_DASHBOARD_BOT_EVENT } from "@/components/dashboard-bot";
+import { refreshLaunchStatus } from "@/lib/launch";
 import { useProjectKey } from "@/lib/project-key";
 
 // The snippet points at this install's own API, which serves the widget at /widget.js.
@@ -82,6 +84,7 @@ function KeyEditor({
                 .filter(Boolean),
             };
       await api.apiKeys.update(projectId, editing.key.id, body);
+      refreshLaunchStatus(projectId);
       onSaved();
       onClose();
     } catch (err) {
@@ -153,6 +156,7 @@ function KeysPanel({
       // A publishable key is what the embed snippet needs — offer it to the right panel.
       if (created.type === "publishable") onCreated(created.key);
       reload();
+      refreshLaunchStatus(projectId);
     } finally {
       setBusy(false);
     }
@@ -162,6 +166,7 @@ function KeysPanel({
     if (!window.confirm(t("embed.revokeConfirm"))) return;
     await api.apiKeys.revoke(projectId, key.id);
     reload();
+    refreshLaunchStatus(projectId);
   }
 
   return (
@@ -341,6 +346,7 @@ function SnippetPanel({
     try {
       await allowDashboardOrigin(value);
       setKey(value);
+      refreshLaunchStatus(projectId);
     } finally {
       setBusy(false);
     }
@@ -352,42 +358,51 @@ function SnippetPanel({
     <Card>
       <CardHeader title={t("embed.snippetTitle")} subtitle={t("embed.snippetSubtitle")} />
       <CardBody>
-        <Field label={t("embed.keyField")} hint={t("embed.keyFieldHint")}>
-          <Input
-            value={draft}
-            placeholder={t("embed.keyPlaceholder")}
-            onChange={(e) => {
-              setDraft(e.target.value);
-              setError(null);
-            }}
-          />
-        </Field>
-        {error && <InlineNotice>{error}</InlineNotice>}
-
-        <div className="row-actions">
-          <Button
-            variant="primary"
-            loading={busy}
-            disabled={!draft.trim()}
-            onClick={() => void deploy()}
-          >
-            {deployedKey ? t("embed.redeploy") : t("embed.deploy")}
-          </Button>
-          {deployedKey && (
-            <Button
-              onClick={() => {
-                clearKey();
-                setDraft("");
-                setNotice(null);
+        <div id="embed-test" tabIndex={-1} className="stack launch-target">
+          <Field label={t("embed.keyField")} hint={t("embed.keyFieldHint")}>
+            <Input
+              value={draft}
+              placeholder={t("embed.keyPlaceholder")}
+              onChange={(e) => {
+                setDraft(e.target.value);
+                setError(null);
               }}
+            />
+          </Field>
+          {error && <InlineNotice>{error}</InlineNotice>}
+
+          <div className="row-actions">
+            <Button
+              variant="primary"
+              loading={busy}
+              disabled={!draft.trim()}
+              onClick={() => void deploy()}
             >
-              {t("embed.clearDeploy")}
+              {deployedKey ? t("embed.redeploy") : t("embed.deploy")}
             </Button>
+            {deployedKey && (
+              <Button
+                onClick={() => {
+                  clearKey();
+                  setDraft("");
+                  setNotice(null);
+                }}
+              >
+                {t("embed.clearDeploy")}
+              </Button>
+            )}
+          </div>
+
+          {notice && <InlineNotice>{notice}</InlineNotice>}
+
+          {deployedKey ? (
+            <Button type="button" onClick={() => window.dispatchEvent(new Event(OPEN_DASHBOARD_BOT_EVENT))}>
+              {t("bot.open")}
+            </Button>
+          ) : (
+            <p className="muted">{t("bot.lockedHint")}</p>
           )}
         </div>
-
-        {notice && <InlineNotice>{notice}</InlineNotice>}
-
         {snippet ? (
           <div className="stack">
             <InlineSuccess>{t("embed.deployed")}</InlineSuccess>
@@ -418,7 +433,9 @@ function EmbedSettings({ projectId, t }: { projectId: string; t: TranslateFn }) 
     <div className="stack">
       <InstallVerifier projectId={projectId} />
       <div className="embed-layout">
-        <KeysPanel projectId={projectId} keys={keys} onCreated={setFreshKey} t={t} />
+        <div id="embed-keys" tabIndex={-1} className="launch-target">
+          <KeysPanel projectId={projectId} keys={keys} onCreated={setFreshKey} t={t} />
+        </div>
         <SnippetPanel projectId={projectId} keys={keys} candidateKey={freshKey} t={t} />
       </div>
     </div>

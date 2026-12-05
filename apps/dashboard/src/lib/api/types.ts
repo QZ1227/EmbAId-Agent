@@ -254,6 +254,7 @@ export interface ConversationQuery {
   project_id: string;
   channel?: string;
   is_sandbox?: boolean;
+  completed_only?: boolean;
   start?: string;
   end?: string;
   q?: string;

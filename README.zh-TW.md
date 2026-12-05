@@ -827,6 +827,10 @@ LANDING_DASHBOARD_URL=https://app.example.com node apps/landing/build.mjs
 widget 啟動時會從 `GET /v1/widget-config` 讀取外觀與建議問題，所以在儀表板做的修改，重新整理頁面就會生效，
 不用改動你的網站。它完全在 Shadow DOM 裡渲染，網站的 CSS 不會影響它，它的樣式也不會外洩。
 
+**發布嵌入程式碼。** 把程式碼加到網站共用版型的 `</body>` 前，或使用 CMS 的全站自訂程式碼區，
+再發布網站。用開發者工具修改只影響目前的頁面，重新整理就會消失。先在「嵌入設定」開啟測試
+機器人，再到已發布的頁面送一題，確認安裝狀態。
+
 **上線前：**
 
 - 用 **https** 提供 API。https 的網頁無法載入 http 的 script，也無法呼叫 http 的 API。

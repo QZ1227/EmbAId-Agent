@@ -1,5 +1,6 @@
 const zhTW = {
   onboarding: {
+    completedStep: "已完成：{step}",
     title: "上線進度",
     done: "已完成",
     collapse: "收合進度",
@@ -10,7 +11,7 @@ const zhTW = {
     stepIndexed: "確認索引完成",
     stepTest: "試答驗證",
     stepCustomize: "調整人格與外觀",
-    stepEmbed: "金鑰與允許網域",
+    stepEmbed: "準備網站金鑰",
     stepLive: "確認網站上線",
     ctaKnowledge: "前往知識庫",
     ctaIndexed: "檢查索引狀態",
@@ -584,7 +585,7 @@ const zhTW = {
     deploy: "部署",
     redeploy: "重新部署",
     deployed: "已部署。右下角的測試機器人已啟用。",
-    deployHint: "把下面這段程式碼貼進網站 </body> 之前。",
+    deployHint: "將程式碼加入網站共用版型的 </body> 前，或貼到 CMS 的全站自訂程式碼區，再發布網站。公開網站請使用可連線的 HTTPS API，並將網站來源加入這把金鑰。",
     notDeployed: "尚未部署。填入可公開金鑰後按「部署」。",
     copySnippet: "複製程式碼",
     clearDeploy: "取消部署",

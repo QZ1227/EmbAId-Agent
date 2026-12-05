@@ -21,6 +21,7 @@ from ...rag.types import ChatTurn
 from ...search.factory import get_search_backend
 from ..deps import KeyDep, SessionDep
 from ..errors import NotFound, ProviderUnavailable
+from ..validation import allowed_origin
 
 logger = logging.getLogger(__name__)
 
@@ -67,22 +68,28 @@ def _build_runtime(project: Project) -> pipeline.RagRuntime:
         raise ProviderUnavailable(str(exc)) from exc
 
 
-def _channel(is_sandbox: bool, origin: str | None) -> str:
-    """Where a new conversation came from. Chats started inside the dashboard are kept
-    apart from real website traffic, so a live install can be told from a test."""
-    if is_sandbox:
+def _channel(key_type: str, origin: str | None) -> str:
+    """Separate dashboard testing, website widgets, and direct API calls."""
+    if key_type == "sandbox" or not origin:
         return "api"
+
     dashboard = get_settings().dashboard_url.rstrip("/")
-    if origin and origin.rstrip("/") == dashboard:
+    if origin.rstrip("/") == dashboard:
         return "dashboard"
-    return "widget"
+    if key_type == "publishable" and "://" in origin:
+        try:
+            allowed_origin(origin)
+        except ValueError:
+            return "api"
+        return "widget"
+    return "api"
 
 
 async def _resolve_conversation(
     session: AsyncSession,
     project: Project,
     payload: ChatRequest,
-    is_sandbox: bool,
+    key_type: str,
     origin: str | None = None,
 ) -> Conversation:
     if payload.conversation_id:
@@ -99,9 +106,9 @@ async def _resolve_conversation(
 
     conversation = Conversation(
         project_id=project.id,
-        channel=_channel(is_sandbox, origin),
+        channel=_channel(key_type, origin),
         visitor_id=payload.visitor_id,
-        is_sandbox=is_sandbox,
+        is_sandbox=key_type == "sandbox",
         locale=payload.locale or project.default_locale,
         title=payload.message[:120],
     )
@@ -130,7 +137,7 @@ async def chat(
     runtime = _build_runtime(project)
 
     conversation = await _resolve_conversation(
-        session, project, payload, context.is_sandbox, request.headers.get("origin")
+        session, project, payload, context.api_key.type, request.headers.get("origin")
     )
     history = await _load_history(session, conversation.id)
 
