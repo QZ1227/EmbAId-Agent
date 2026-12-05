@@ -2,7 +2,7 @@
 
 # EmbAId Agent
 
-**Embed a customizable, self-hostable AI assistant into a website with a single `<script>` tag.**
+**Embed an AI Agent into any website via single <script> tag. RAG-powered, customizable, and self-hosted.**
 
 RAG over your own content, with streamed retrieval progress, source citations, and a configurable
 refusal threshold. Model-directed tool use and conflict-aware retrieval are on the research roadmap.
