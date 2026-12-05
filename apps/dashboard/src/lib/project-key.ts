@@ -1,41 +1,46 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 
-// Where a stored key came from. The playground holds whatever key the user pasted
-// to test with (often a secret one); the embed scope holds the publishable key the
-// user deployed, which is what unlocks the dashboard's floating bot.
-export type KeyScope = "playground" | "embed";
+// Holds the publishable key the user deployed on /embed, which unlocks the
+// dashboard's floating bot.
+export type KeyScope = "embed";
+
+const KEY_CHANGE_EVENT = "embaid:project-key-change";
 
 function storageKey(projectId: string, scope: KeyScope): string {
-  // The playground slot predates scoping — keep its name so existing keys survive.
-  return scope === "playground" ? `embaid.key.${projectId}` : `embaid.${scope}.${projectId}`;
+  return `embaid.${scope}.${projectId}`;
+}
+
+function subscribe(callback: () => void): () => void {
+  window.addEventListener("storage", callback);
+  window.addEventListener(KEY_CHANGE_EVENT, callback);
+  return () => {
+    window.removeEventListener("storage", callback);
+    window.removeEventListener(KEY_CHANGE_EVENT, callback);
+  };
 }
 
 export function useProjectKey(
   projectId: string | null,
-  scope: KeyScope = "playground",
+  scope: KeyScope = "embed",
 ): {
   key: string | null;
   setKey: (value: string) => void;
   clearKey: () => void;
 } {
-  const [key, setKeyState] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!projectId) {
-      setKeyState(null);
-      return;
-    }
-    setKeyState(window.localStorage.getItem(storageKey(projectId, scope)));
-  }, [projectId, scope]);
+  const key = useSyncExternalStore(
+    subscribe,
+    () => (projectId ? window.localStorage.getItem(storageKey(projectId, scope)) : null),
+    () => null,
+  );
 
   const setKey = useCallback(
     (value: string) => {
       if (!projectId) return;
       const trimmed = value.trim();
       window.localStorage.setItem(storageKey(projectId, scope), trimmed);
-      setKeyState(trimmed);
+      window.dispatchEvent(new Event(KEY_CHANGE_EVENT));
     },
     [projectId, scope],
   );
@@ -43,7 +48,7 @@ export function useProjectKey(
   const clearKey = useCallback(() => {
     if (!projectId) return;
     window.localStorage.removeItem(storageKey(projectId, scope));
-    setKeyState(null);
+    window.dispatchEvent(new Event(KEY_CHANGE_EVENT));
   }, [projectId, scope]);
 
   return { key, setKey, clearKey };
