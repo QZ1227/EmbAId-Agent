@@ -1152,7 +1152,7 @@ select {
   display: flex;
   gap: 12px;
   flex-wrap: wrap;
-  align-items: flex-end;
+  align-items: flex-start;
 }
 
 .kb-web-form__row> :first-child {
