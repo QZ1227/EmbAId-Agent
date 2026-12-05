@@ -22,13 +22,20 @@ from ..search.base import IndexedChunk
 from ..security.api_keys import sign_payload
 from ..security.outbound import pinned_client
 from ..tasks.queue import enqueue
-from . import runtime
+from . import crawl_progress, runtime
 from .chunking import chunk_text
 from .connectors import build_connector
 from .contextual import contextualize, embedding_inputs
-from .crawl_errors import format_source_error
+from .crawl_errors import CrawlFailure, format_source_error
 from .loaders import load_document
-from .web import crawl_site, expand_sitemap, fetch_page
+from .web import (
+    DEFAULT_MAX_PAGES,
+    FetchedPage,
+    crawl_page_limit,
+    crawl_site,
+    expand_sitemap,
+    fetch_page,
+)
 
 EMBED_BATCH_SIZE = 64
 ERROR_MAX_CHARS = 2000
@@ -80,8 +87,22 @@ def _truncate(message: str) -> str:
 
 
 async def ingest_document(
-    ctx: dict[str, Any], document_id: str, force: bool = False
+    ctx: dict[str, Any], document_id: str, force: bool = False, crawl_run_id: str | None = None
 ) -> dict[str, Any]:
+    if crawl_run_id is None:
+        return await _ingest_document(ctx, document_id, force)
+    if not await crawl_progress.document_pending(crawl_run_id, document_id):
+        return {"status": "skipped", "document_id": document_id}
+    indexed = False
+    try:
+        outcome = await _ingest_document(ctx, document_id, force)
+        indexed = outcome.get("status") in {"ready", "skipped"}
+        return outcome
+    finally:
+        await crawl_progress.document_done(crawl_run_id, document_id, indexed)
+
+
+async def _ingest_document(ctx: dict[str, Any], document_id: str, force: bool) -> dict[str, Any]:
     async with session_scope() as session:
         document = await session.get(Document, document_id)
         if document is None:
@@ -210,6 +231,13 @@ async def _embed(model: Any, texts: list[str]) -> list[list[float]]:
 
 async def ingest_source(ctx: dict[str, Any], source_id: str) -> dict[str, Any]:
     async with session_scope() as session:
+        source_type = await session.scalar(
+            select(IngestionSource.type).where(IngestionSource.id == source_id)
+        )
+    if source_type == "url_crawl":
+        return await _ingest_crawl_source(ctx, source_id)
+
+    async with session_scope() as session:
         source = await session.get(IngestionSource, source_id)
         if source is None:
             return {"status": "missing", "source_id": source_id}
@@ -251,9 +279,6 @@ async def _expand_source(
         )
         return list(result.scalars().all())
 
-    if source.type == "url_crawl":
-        return await _expand_crawl(ctx, session, source, project)
-
     if source.type == "sitemap":
         return await _expand_sitemap(ctx, session, source, project)
 
@@ -263,34 +288,97 @@ async def _expand_source(
     raise ValueError(f"unsupported source type: {source.type}")
 
 
-async def _expand_crawl(
+async def _ingest_crawl_source(ctx: dict[str, Any], source_id: str) -> dict[str, Any]:
+    async with session_scope() as session:
+        source = await session.get(IngestionSource, source_id)
+        if source is None or await session.get(Project, source.project_id) is None:
+            return {"status": "missing", "source_id": source_id}
+        config = source.config or {}
+        project_id = source.project_id
+        run_id = await crawl_progress.start(session, source_id)
+    if run_id is None:
+        return {"status": "skipped", "source_id": source_id}
+
+    failed = 0
+    page_error: str | None = None
+    report_after = 0.0
+
+    async def report(pages: int, errors: int, error: str | None) -> None:
+        nonlocal failed, page_error, report_after
+        failed, page_error = errors, _truncate(error) if error else None
+        now = asyncio.get_running_loop().time()
+        if now >= report_after:
+            await crawl_progress.fetched(run_id, pages, failed, page_error)
+            report_after = now + 0.5
+
+    try:
+        url = config.get("url")
+        if not url:
+            raise CrawlFailure("Website crawl requires a URL.")
+        # Existing sources may contain a numeric string accepted by older versions.
+        configured_limit = config.get("max_pages", DEFAULT_MAX_PAGES)
+        if isinstance(configured_limit, str):
+            legacy_limit = configured_limit.strip().lstrip("0")
+            if re.fullmatch(r"[0-9]{1,3}", legacy_limit):
+                configured_limit = int(legacy_limit)
+        pages = await crawl_site(
+            str(url),
+            max_pages=crawl_page_limit(configured_limit),
+            delay=float(config.get("delay", 0.5)),
+            fetcher=runtime.page_fetcher(ctx),
+            respect_robots=bool(config.get("respect_robots", True)),
+            on_progress=report,
+        )
+        await crawl_progress.fetched(run_id, len(pages), failed, page_error)
+        if not any(page.text.strip() for page in pages):
+            raise CrawlFailure("The crawl found no readable pages.")
+
+        async with session_scope() as session:
+            if await session.get(IngestionSource, source_id) is None:
+                return {"status": "missing", "source_id": source_id}
+            document_ids = await _store_crawled_pages(ctx, session, project_id, source_id, pages)
+            await crawl_progress.start_indexing(session, source_id, run_id, document_ids)
+    except asyncio.CancelledError:
+        await crawl_progress.fail(run_id, "The crawl stopped before it could finish.")
+        raise
+    except Exception as exc:
+        error = _truncate(format_source_error(exc))
+        await crawl_progress.fail(run_id, error)
+        return {"status": "failed", "source_id": source_id, "error": error}
+
+    try:
+        for document_id in document_ids:
+            try:
+                await dispatch_document(document_id, ctx, crawl_run_id=run_id)
+            except Exception:
+                await crawl_progress.document_done(run_id, document_id, indexed=False)
+    except asyncio.CancelledError:
+        await crawl_progress.fail(run_id, "The crawl stopped before it could finish.")
+        raise
+
+    async with session_scope() as session:
+        result = await session.scalar(
+            select(IngestionSource.status).where(IngestionSource.id == source_id)
+        )
+    return {"status": result or "missing", "source_id": source_id, "documents": len(document_ids)}
+
+
+async def _store_crawled_pages(
     ctx: dict[str, Any],
     session: AsyncSession,
-    source: IngestionSource,
-    project: Project,
+    project_id: str,
+    source_id: str,
+    pages: list[FetchedPage],
 ) -> list[str]:
-    config = source.config or {}
-    url = config.get("url")
-    if not url:
-        raise ValueError("url_crawl source requires a url in config")
-
-    pages = await crawl_site(
-        str(url),
-        max_pages=int(config.get("max_pages", 25)),
-        delay=float(config.get("delay", 0.5)),
-        fetcher=runtime.page_fetcher(ctx),
-        respect_robots=bool(config.get("respect_robots", True)),
-    )
-
     store = runtime.storage(ctx)
     document_ids: list[str] = []
     for page in pages:
         if not page.text.strip():
             continue
         document = await _upsert_document(
-            session, project.id, source.id, title=page.title, url=page.url
+            session, project_id, source_id, title=page.title, url=page.url
         )
-        key = storage_key_for(project.id, document.id, "page.txt")
+        key = storage_key_for(project_id, document.id, "page.txt")
         await store.put(key, page.text.encode("utf-8"), "text/plain")
         document.storage_key = key
         document_ids.append(document.id)
@@ -457,10 +545,13 @@ async def deliver_webhook(ctx: dict[str, Any], delivery_id: str) -> dict[str, An
         }
 
 
-async def dispatch_document(document_id: str, ctx: dict[str, Any] | None = None) -> str | None:
-    job_id = await enqueue("ingest_document", document_id)
+async def dispatch_document(
+    document_id: str, ctx: dict[str, Any] | None = None, *, crawl_run_id: str | None = None
+) -> str | None:
+    args = (document_id,) if crawl_run_id is None else (document_id, False, crawl_run_id)
+    job_id = await enqueue("ingest_document", *args)
     if job_id is None:
-        await ingest_document(ctx or {}, document_id)
+        await ingest_document(ctx or {}, document_id, crawl_run_id=crawl_run_id)
     return job_id
 
 
