@@ -44,6 +44,17 @@ from setup_cli.ui.json_output import render_json
 from setup_cli.ui.terminal import render_terminal
 
 
+def _api_venv_layout(root: Path) -> tuple[Path, Path]:
+    """Create the host's expected API venv paths for mocked probe tests."""
+    venv = root / "apps/api/.venv"
+    if sys.platform == "win32":
+        return venv / "Scripts/python.exe", venv / "Lib/site-packages"
+    return (
+        venv / "bin/python",
+        venv / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages",
+    )
+
+
 class VersionTests(unittest.TestCase):
     def test_version_parse_and_compatibility(self):
         self.assertEqual(parse_version("v22.3.1"), (22, 3, 1))
@@ -315,6 +326,37 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(Path(result.stdout.strip()).resolve(), target.resolve())
             self.assertEqual(Path.cwd(), before)
 
+    def test_relative_path_executable_is_anchored_by_shared_runner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "target"
+            target.mkdir()
+            before = Path.cwd()
+            original_path = os.environ.get("PATH")
+            with (
+                patch("setup_cli.core.commands.shutil.which", return_value="./corepack-shim"),
+                patch("setup_cli.core.commands.subprocess.Popen") as popen,
+                patch(
+                    "setup_cli.core.commands.Path.resolve",
+                    side_effect=AssertionError("the executable shim must not be dereferenced"),
+                ) as resolve,
+            ):
+                process = popen.return_value
+                process.stdout = io.BytesIO(b"")
+                process.stderr = io.BytesIO(b"")
+                process.wait.return_value = 0
+                process.returncode = 0
+                result = run_command(["doctor-probe", "--version"], cwd=target)
+
+            invoked_executable = popen.call_args.args[0][0]
+            self.assertEqual(invoked_executable, os.path.abspath("./corepack-shim"))
+            self.assertTrue(invoked_executable.endswith("corepack-shim"))
+            self.assertEqual(popen.call_args.kwargs["cwd"], target)
+            self.assertEqual(Path.cwd(), before)
+            self.assertEqual(os.environ.get("PATH"), original_path)
+            resolve.assert_not_called()
+            self.assertEqual(result.returncode, 0)
+
+    @unittest.skipUnless(os.name == "posix", "uses a POSIX shell script and symlink")
     def test_relative_path_executable_is_anchored_before_child_cwd_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             origin = Path(directory) / "origin"
@@ -782,10 +824,10 @@ class DependencyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.assertEqual(_api_dependencies(root).status, Status.FAIL)
-            python = root / "apps/api/.venv/bin/python"
+            python, site_packages = _api_venv_layout(root)
             python.parent.mkdir(parents=True)
             python.touch()
-            (root / "apps/api/.venv/lib/python3.13/site-packages").mkdir(parents=True)
+            site_packages.mkdir(parents=True)
             with patch(
                 "setup_cli.deployments.local.run_command",
                 return_value=CommandResult(str(python), 0, "\n"),
@@ -825,12 +867,10 @@ class DependencyTests(unittest.TestCase):
             with self.subTest(result=result):
                 with tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
-                    python = root / "apps/api/.venv/bin/python"
+                    python, site_packages = _api_venv_layout(root)
                     python.parent.mkdir(parents=True)
                     python.touch()
-                    (root / "apps/api/.venv/lib/python3.13/site-packages").mkdir(
-                        parents=True
-                    )
+                    site_packages.mkdir(parents=True)
                     with patch(
                         "setup_cli.deployments.local.run_command", return_value=result
                     ):
@@ -852,6 +892,7 @@ class DependencyTests(unittest.TestCase):
                 if expected_status == Status.FAIL:
                     self.assertEqual(check.message_key, "dependencies.api.incomplete")
 
+    @unittest.skipUnless(os.name == "posix", "tests Unix multi-version site-packages filtering")
     def test_api_probe_does_not_accept_packages_from_other_python_site_packages(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -868,6 +909,7 @@ class DependencyTests(unittest.TestCase):
             check = _api_dependencies(root)
         self.assertEqual(check.status, Status.FAIL)
 
+    @unittest.skipUnless(os.name == "posix", "uses a Unix venv interpreter symlink")
     def test_api_probe_accepts_complete_packages_in_selected_site_packages(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -885,6 +927,31 @@ class DependencyTests(unittest.TestCase):
 
         self.assertEqual(check.status, Status.PASS)
         self.assertEqual(DoctorReport({}, [check]).exit_code, 0)
+
+    def test_api_probe_uses_windows_venv_paths_and_site_packages_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            python = root / "apps/api/.venv/Scripts/python.exe"
+            site_packages = root / "apps/api/.venv/Lib/site-packages"
+            python.parent.mkdir(parents=True)
+            python.touch()
+            site_packages.mkdir(parents=True)
+
+            with patch(
+                "setup_cli.deployments.local.run_command",
+                return_value=CommandResult(str(python), 0, "\n"),
+            ) as run:
+                check = _api_dependencies(root)
+
+        self.assertEqual(check.status, Status.PASS)
+        command = run.call_args.args[0]
+        self.assertEqual(command[0], str(python))
+        self.assertIn("-I", command)
+        self.assertIn("-S", command)
+        self.assertIn("-B", command)
+        self.assertEqual(json.loads(command[-1]), [str(site_packages)])
+        probe = command[command.index("-c") + 1]
+        self.assertIn("sys.platform=='win32'", probe)
 
     def test_node_and_pnpm_probes_use_target_root_from_external_working_directory(self):
         with tempfile.TemporaryDirectory() as directory:
