@@ -319,7 +319,7 @@ const zhTW = {
     pastedText: "複製的文字",
     comingSoon: "即將推出",
     startCrawl: "開始爬取",
-    crawlStarted: "已加入爬取佇列，可在來源清單查看進度。",
+    crawlStarted: "已送出爬取請求，請至來源清單查看最新狀態。",
     uploadFailed: "上傳失敗，請確認檔案格式。",
     colName: "名稱",
     tokenCount: "Token 數",

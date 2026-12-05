@@ -322,7 +322,7 @@ const en: LocaleMessages = {
     pastedText: "Pasted text",
     comingSoon: "Coming soon",
     startCrawl: "Start crawl",
-    crawlStarted: "Crawl queued. Track progress in the source list.",
+    crawlStarted: "Crawl request submitted. See the latest status in the source list.",
     uploadFailed: "Upload failed. Check the file format.",
     colName: "Name",
     tokenCount: "Tokens",
