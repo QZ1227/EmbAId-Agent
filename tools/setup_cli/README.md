@@ -14,6 +14,16 @@ elsewhere. Adding a platform profile requires an adapter under `setup_cli/platfo
 to `setup_cli/platforms/__init__.py`; this extension point does not itself provide Windows, Linux,
 or macOS Intel support. Tool commands and environment paths still need platform-specific validation.
 
+The Python version check prefers the interpreter in `apps/api/.venv`, matching the API dependency
+probe. It falls back to `python3` or `python` on `PATH` only when the API virtual environment is
+absent. An existing but unusable API environment is reported as an error rather than masked by a
+different Python. Doctor does not search for or download uv-managed Python installations.
+
+The Node.js, Python, and pnpm checks retain prerelease suffixes in detected versions. Prerelease
+builds do not satisfy the stable minimum or exact pnpm version requirement. The pnpm version probe
+runs with the resolved repository root as its working directory so project shims use the target
+project context; Corepack network access remains disabled.
+
 Prepare this standalone environment once from the repository root. It does not use the API virtual
 environment:
 
@@ -93,14 +103,17 @@ It checks the model/provider defaults declared in `apps/api/src/config.py` witho
 API or installing its dependencies. Its small read-only dotenv reader supports common `export`,
 quoted values, comments, and `${NAME}` / `${NAME:-default}` expansion. As in the API's dotenv
 parser, bare `$NAME` is left unchanged, and a defined empty variable remains empty rather than
-selecting the fallback. It does not run
-Pydantic validators or promise complete `python-dotenv` compatibility; API-specific type validation
-and all other settings are outside this diagnostic subset. Secret values are never included in
-results.
+selecting the fallback. For known API settings, a parsed value beginning with `#` maps to the
+literal field default, matching the relevant `_clean_env_strings()` behavior without importing or
+initializing API Settings. Doctor does not run the remaining Pydantic validators or promise
+complete `python-dotenv` compatibility; API-specific type validation and all other settings are
+outside this diagnostic subset. Secret values are never included in results.
 
 Frontend dependency checks resolve representative local workspace packages without installing
 anything. API dependency checks use `PathFinder` against the existing API virtual environment and
-do not import package code, evaluate `.pth` files, or prove transitive/runtime compatibility. The
+restrict Unix package discovery to the selected interpreter's Python major/minor site-packages (or
+the Windows venv `Lib/site-packages` directory). They do not import package code, evaluate `.pth`
+files, or prove transitive/runtime compatibility. The
 Ollama URL must be HTTP(S) loopback; proxy use and redirects are disabled. Ollama tags confirm only
 an exact normalized model name/tag match. `/health` is liveness only, and the dashboard/Ollama/API
 checks do not establish full application readiness.
@@ -130,6 +143,14 @@ scope.
 使用 Darwin adapter，其他系統則使用明確標示不支援的平台 adapter。新增平台設定時，需在
 `setup_cli/platforms/` 新增 adapter，並更新 `setup_cli/platforms/__init__.py` 的選擇器；這個擴充點
 本身不代表已支援 Windows、Linux 或 macOS Intel。工具命令與環境路徑仍需逐平台驗證。
+
+Python 版本檢查會優先使用 `apps/api/.venv` 內的解譯器，與 API 依賴探測使用相同環境。只有 API
+虛擬環境不存在時，才回退到 PATH 中的 `python3` 或 `python`。若虛擬環境存在但無法使用，Doctor
+會回報錯誤，不會用其他 Python 掩蓋問題。Doctor 不搜尋或下載 uv 管理的 Python 安裝。
+
+Node.js、Python 與 pnpm 診斷會保留偵測版本中的 prerelease 後綴；prerelease 不符合正式版最低
+需求或 pnpm 的精確版本要求。pnpm 版本探測會以解析後的 repository root 作為工作目錄，使專案 shim
+依目標專案環境執行；Corepack 網路存取仍維持停用。
 
 在 repository 根目錄建立獨立的 Doctor 環境；它不會使用 API 虛擬環境：
 
@@ -201,12 +222,15 @@ JSON 包含 `schema_version`、`platform`、`checks`、`summary` 與計算後的
 Doctor 讀取 `apps/api/.env`，並以不區分大小寫的環境變數覆寫檔案值。它參照
 `apps/api/src/config.py` 中的模型與 provider 預設值，不匯入 API，也不安裝 API 依賴。唯讀 dotenv
 解析器支援常見的 `export`、引號、註解與 `${NAME}`、`${NAME:-default}` 插值。與 API dotenv
-解析器相同，單獨的 `$NAME` 不會展開；已定義但為空的變數也會維持空值，不套用 fallback。它不執行
-Pydantic validators，也不宣稱完整相容 `python-dotenv`。API 專屬型別驗證及其他設定不在此診斷子集；
+解析器相同，單獨的 `$NAME` 不會展開；已定義但為空的變數也會維持空值，不套用 fallback。對已知 API
+設定，解析後以 `#` 開頭的值會採用欄位字面預設值，符合 `_clean_env_strings()` 的相關行為，但不匯入
+或初始化 API Settings。Doctor 不執行其餘 Pydantic validators，也不宣稱完整相容 `python-dotenv`。
+API 專屬型別驗證及其他設定不在此診斷子集；
 敏感設定值不會加入診斷結果。
 
 前端依賴檢查只解析代表性的本機 workspace 套件，不安裝依賴。API 依賴檢查以 `PathFinder` 在既有
-API 虛擬環境中查找套件，不匯入套件程式碼、不執行 `.pth` 檔，也不保證轉接依賴或執行階段相容性。
+API 虛擬環境中查找套件；Unix 僅搜尋所選解譯器相同 Python 主次版本的 site-packages，Windows 使用
+venv 的 `Lib/site-packages`。它不匯入套件程式碼、不執行 `.pth` 檔，也不保證轉接依賴或執行階段相容性。
 Ollama URL 僅接受 HTTP(S) loopback，停用 proxy 並拒絕 redirect。模型檢查只比對 Ollama tags 的正規化
 模型名稱與 tag。`/health` 僅代表存活狀態；服務檢查不代表應用程式完整就緒。
 

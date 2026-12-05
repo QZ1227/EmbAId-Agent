@@ -3,6 +3,7 @@ import shutil
 import subprocess
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 
 MAX_STDOUT_BYTES = 1000
 MAX_STDERR_BYTES = 300
@@ -54,7 +55,9 @@ def _read_bounded(stream, limit: int, result: list[bytes]) -> None:
     result.append(bytes(captured))
 
 
-def run_command(command: list[str], timeout: float = 3.0) -> CommandResult:
+def run_command(
+    command: list[str], timeout: float = 3.0, cwd: Path | None = None
+) -> CommandResult:
     """Run a bounded non-shell command with a minimal environment and output cap."""
     if not command:
         return CommandResult("", None, error="not_found")
@@ -68,6 +71,7 @@ def run_command(command: list[str], timeout: float = 3.0) -> CommandResult:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=_child_environment(),
+            cwd=cwd,
         )
     except OSError:
         return CommandResult(command[0], None, error="execution_failed")

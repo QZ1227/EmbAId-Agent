@@ -25,4 +25,13 @@ def at_least(detected: str, required: str) -> bool | None:
 
 def is_prerelease(text: str) -> bool:
     match = re.search(r"(?<!\d)\d+(?:\.\d+){0,3}([^\s]*)", text)
-    return bool(match and re.search(r"(?:a|b|rc|dev|alpha|beta)", match.group(1), re.I))
+    suffix = match.group(1).split("+", maxsplit=1)[0] if match else ""
+    return bool(
+        suffix
+        and (
+            suffix.startswith("-")
+            or re.search(
+                r"(?:a|b|rc|dev|alpha|beta|pre|preview)", suffix, re.IGNORECASE
+            )
+        )
+    )

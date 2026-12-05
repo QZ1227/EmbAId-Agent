@@ -10,22 +10,25 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from rich.console import Console
-from setup_cli.core.commands import _child_environment, run_command
+from setup_cli.core.commands import CommandResult, _child_environment, run_command
 from setup_cli.core.http import (
     NoRedirectHandler,
     open_without_redirect,
     validate_loopback_http_url,
 )
 from setup_cli.core.models import CheckResult, DoctorReport, Status
-from setup_cli.core.versions import at_least, parse_version
+from setup_cli.core.versions import at_least, is_prerelease, parse_version
 from setup_cli.deployments.local import (
     LocalDeployment,
     _api_dependencies,
+    _api_venv_python,
     _config_check,
     _frontend_dependencies,
+    _python_tool_check,
     _service,
     _tool,
     read_env,
+    run_diagnostics,
 )
 from setup_cli.doctor import main
 from setup_cli.platforms import darwin, get_platform_adapter
@@ -61,6 +64,38 @@ class VersionTests(unittest.TestCase):
                 _tool("tool.node", ["node", "--version"], True, "20").required_version,
                 ">=20",
             )
+
+    def test_prerelease_versions_are_preserved_and_not_accepted_as_releases(self):
+        cases = (
+            ("node", "v20.0.0-rc.1", "20", False),
+            ("node", "v20.0.0-nightly.1", "20", False),
+            ("python", "Python 3.13.0rc1", "3.13", False),
+            ("pnpm", "10.33.0-rc.1", "10.33.0", False),
+            ("node", "v20.0.0", "20", True),
+            ("python", "Python 3.13.0", "3.13", True),
+            ("pnpm", "10.33.0", "10.33.0", True),
+            ("node", "v19.9.9", "20", False),
+            ("node", "v21.0.0", "20", True),
+        )
+        for tool, output, required, compatible in cases:
+            with self.subTest(tool=tool, output=output):
+                with patch(
+                    "setup_cli.deployments.local.run_command",
+                    return_value=CommandResult(tool, 0, output),
+                ):
+                    check = _tool(
+                        "tool.pnpm" if tool == "pnpm" else f"tool.{tool}",
+                        [tool, "--version"],
+                        True,
+                        required,
+                        exact=tool == "pnpm",
+                    )
+                self.assertEqual(check.detected_version, output.removeprefix("Python ").removeprefix("v"))
+                self.assertEqual(check.status, Status.PASS if compatible else Status.FAIL)
+                prerelease = any(
+                    marker in output.lower() for marker in ("-rc", "rc1", "nightly")
+                )
+                self.assertEqual(is_prerelease(check.detected_version or ""), prerelease)
         with patch(
             "setup_cli.deployments.local.run_command",
             return_value=CommandResult("pnpm", None, error="not_found"),
@@ -112,7 +147,174 @@ class PlatformTests(unittest.TestCase):
         self.assertIsInstance(get_platform_adapter("Darwin"), DarwinPlatformAdapter)
 
 
+class PythonRuntimeTests(unittest.TestCase):
+    def make_venv_python(self, root: Path, windows: bool = False) -> Path:
+        executable = (
+            root / "apps/api/.venv/Scripts/python.exe"
+            if windows
+            else root / "apps/api/.venv/bin/python"
+        )
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        executable.touch()
+        return executable
+
+    def test_api_python_313_takes_precedence_over_path_python_39(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            api_python = self.make_venv_python(root)
+            with (
+                patch(
+                    "setup_cli.deployments.local.run_command",
+                    return_value=CommandResult(str(api_python), 0, "Python 3.13.4"),
+                ) as run,
+                patch(
+                    "setup_cli.deployments.local._find_python",
+                    return_value="python3",
+                ) as find_python,
+            ):
+                check = _python_tool_check(root, "3.13")
+        self.assertEqual(check.status, Status.PASS)
+        self.assertEqual(check.detected_version, "3.13.4")
+        self.assertEqual(run.call_args.args[0][0], str(api_python))
+        find_python.assert_not_called()
+        self.assertEqual(DoctorReport({}, [check]).exit_code, 0)
+
+    def test_incompatible_api_python_is_not_masked_by_compatible_path_python(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            api_python = self.make_venv_python(root)
+            with (
+                patch(
+                    "setup_cli.deployments.local.run_command",
+                    return_value=CommandResult(str(api_python), 0, "Python 3.12.8"),
+                ) as run,
+                patch(
+                    "setup_cli.deployments.local._find_python",
+                    return_value="python3",
+                ) as find_python,
+            ):
+                check = _python_tool_check(root, "3.13")
+        self.assertEqual(check.status, Status.FAIL)
+        self.assertEqual(check.detected_version, "3.12.8")
+        self.assertEqual(check.required_version, ">=3.13")
+        self.assertEqual(run.call_args.args[0][0], str(api_python))
+        find_python.assert_not_called()
+        self.assertEqual(DoctorReport({}, [check]).exit_code, 1)
+
+    def test_api_python_passes_when_path_has_no_python(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            api_python = self.make_venv_python(root)
+            with (
+                patch(
+                    "setup_cli.deployments.local.run_command",
+                    return_value=CommandResult(str(api_python), 0, "Python 3.13.1"),
+                ),
+                patch(
+                    "setup_cli.deployments.local._find_python",
+                    side_effect=AssertionError("PATH fallback should not be used"),
+                ),
+            ):
+                check = _python_tool_check(root, "3.13")
+        self.assertEqual(check.status, Status.PASS)
+
+    def test_path_python_is_used_when_api_venv_is_absent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                patch(
+                    "setup_cli.deployments.local._find_python",
+                    return_value="python3",
+                ),
+                patch(
+                    "setup_cli.deployments.local.run_command",
+                    return_value=CommandResult("python3", 0, "Python 3.13.2"),
+                ) as run,
+            ):
+                check = _python_tool_check(root, "3.13")
+        self.assertEqual(check.status, Status.PASS)
+        self.assertEqual(run.call_args.args[0], ["python3", "--version"])
+
+    def test_old_path_python_fails_when_api_venv_is_absent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                patch(
+                    "setup_cli.deployments.local._find_python",
+                    return_value="python3",
+                ),
+                patch(
+                    "setup_cli.deployments.local.run_command",
+                    return_value=CommandResult("python3", 0, "Python 3.9.18"),
+                ),
+            ):
+                check = _python_tool_check(root, "3.13")
+        self.assertEqual(check.status, Status.FAIL)
+        self.assertEqual(check.detected_version, "3.9.18")
+        self.assertEqual(DoctorReport({}, [check]).exit_code, 1)
+
+    def test_api_venv_execution_error_does_not_fall_back_to_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            api_python = self.make_venv_python(root)
+            with (
+                patch(
+                    "setup_cli.deployments.local.run_command",
+                    return_value=CommandResult(
+                        str(api_python), None, error="execution_failed"
+                    ),
+                ) as run,
+                patch(
+                    "setup_cli.deployments.local._find_python",
+                    side_effect=AssertionError("broken venv must not fall back"),
+                ),
+            ):
+                check = _python_tool_check(root, "3.13")
+        self.assertEqual(check.status, Status.ERROR)
+        self.assertEqual(DoctorReport({}, [check]).exit_code, 2)
+        self.assertNotIn(str(api_python), check.message + check.recommendation)
+        self.assertEqual(run.call_args.args[0][0], str(api_python))
+
+    def test_all_python_interpreters_missing_is_a_failure(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "setup_cli.deployments.local._find_python",
+                return_value="python3",
+            ),
+            patch(
+                "setup_cli.deployments.local.run_command",
+                return_value=CommandResult("python3", None, error="not_found"),
+            ),
+        ):
+            check = _python_tool_check(Path(directory), "3.13")
+        self.assertEqual(check.status, Status.FAIL)
+        self.assertEqual(DoctorReport({}, [check]).exit_code, 1)
+
+    def test_windows_api_venv_python_path_is_recognized(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            api_python = self.make_venv_python(root, windows=True)
+            self.assertEqual(_api_venv_python(root), api_python)
+            with patch(
+                "setup_cli.deployments.local.run_command",
+                return_value=CommandResult(str(api_python), 0, "Python 3.13.3"),
+            ) as run:
+                check = _python_tool_check(root, "3.13")
+        self.assertEqual(check.status, Status.PASS)
+        self.assertEqual(run.call_args.args[0][0], str(api_python))
+
+
 class CommandTests(unittest.TestCase):
+    def test_run_command_uses_requested_cwd_without_changing_process_cwd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory)
+            before = Path.cwd()
+            with patch("setup_cli.core.commands.shutil.which", return_value=sys.executable):
+                result = run_command([sys.executable, "-c", "import os; print(os.getcwd())"], cwd=target)
+            self.assertEqual(Path(result.stdout.strip()).resolve(), target.resolve())
+            self.assertEqual(Path.cwd(), before)
+
     def test_missing_command(self):
         with patch("setup_cli.core.commands.shutil.which", return_value=None):
             self.assertEqual(run_command(["missing"]).error, "not_found")
@@ -220,6 +422,40 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(values["EMPTY_FALLBACK"], "")
         self.assertEqual(values["UNQUOTED"], "$BASE")
         self.assertNotIn("\x1b", values["CTRL"])
+
+    def test_hash_values_match_api_validator_default_semantics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            self.add_api_settings(path)
+            path.write_text(
+                'DEFAULT_CHAT_MODEL= # inline note\n'
+                'DEFAULT_EMBEDDING_MODEL=#literal\n'
+                'DEFAULT_CHAT_PROVIDER=" # quoted"\n'
+                'CUSTOM_EMPTY=\nCUSTOM_HASH=#literal\nTRAILING=value # note\n'
+                'OLLAMA_BASE_URL=http://localhost:11434 # trailing note\n',
+                encoding="utf-8",
+            )
+            env_status, checks, values = _config_check(path, {})
+        self.assertEqual(env_status.status, Status.PASS)
+        required = next(check for check in checks if check.check_id == "config.required")
+        self.assertEqual(required.status, Status.PASS)
+        self.assertEqual(values["DEFAULT_CHAT_MODEL"], "chat-default")
+        self.assertEqual(values["DEFAULT_EMBEDDING_MODEL"], "embedding-default")
+        self.assertEqual(values["DEFAULT_CHAT_PROVIDER"], "anthropic")
+        self.assertEqual(values["CUSTOM_EMPTY"], "")
+        self.assertEqual(values["CUSTOM_HASH"], "#literal")
+        self.assertEqual(values["TRAILING"], "value")
+        self.assertEqual(values["OLLAMA_BASE_URL"], "http://localhost:11434")
+
+    def test_process_environment_hash_value_overrides_dotenv_then_uses_api_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            self.add_api_settings(path)
+            path.write_text("DEFAULT_CHAT_MODEL=file-model\n", encoding="utf-8")
+            _, checks, values = _config_check(path, {"DEFAULT_CHAT_MODEL": "# env note"})
+        required = next(check for check in checks if check.check_id == "config.required")
+        self.assertEqual(required.status, Status.PASS)
+        self.assertEqual(values["DEFAULT_CHAT_MODEL"], "chat-default")
 
     def test_environment_overrides_dotenv_case_insensitively(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -521,6 +757,74 @@ class DependencyTests(unittest.TestCase):
                 ),
             ):
                 self.assertEqual(_api_dependencies(root).status, Status.ERROR)
+
+    def test_api_probe_does_not_accept_packages_from_other_python_site_packages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            venv = root / "apps/api/.venv"
+            python = venv / "bin/python"
+            python.parent.mkdir(parents=True)
+            python.symlink_to(sys.executable)
+            current = f"python{sys.version_info.major}.{sys.version_info.minor}"
+            stale = "python3.9" if current != "python3.9" else "python3.8"
+            stale_site = venv / "lib" / stale / "site-packages"
+            stale_site.mkdir(parents=True)
+            for name in ("fastapi", "uvicorn", "pydantic", "sqlalchemy", "faiss"):
+                (stale_site / name).mkdir()
+            check = _api_dependencies(root)
+        self.assertEqual(check.status, Status.FAIL)
+
+    def test_pnpm_probe_uses_target_root_from_external_working_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "target"
+            root.mkdir()
+            (root / "package.json").write_text(
+                '{"packageManager":"pnpm@10.33.0","engines":{"node":">=20"}}',
+                encoding="utf-8",
+            )
+            (root / "apps/api").mkdir(parents=True)
+            (root / "apps/api/pyproject.toml").write_text(
+                '[project]\nrequires-python = ">=3.13"\n', encoding="utf-8"
+            )
+            ordinary = CheckResult("dummy", "test", Status.PASS, "ok")
+            observed_cwds = []
+
+            def command_result(command, timeout=3, cwd=None):
+                observed_cwds.append((command[0], cwd))
+                if command[0] == "brew":
+                    return CommandResult("brew", None, error="not_found")
+                if command[0] == "node" and "--version" in command:
+                    return CommandResult("node", 0, "v22.0.0")
+                if command[0] == "pnpm":
+                    # A project shim reports the pinned version only at target root.
+                    version = "10.33.0" if cwd == root else "10.32.0"
+                    return CommandResult("pnpm", 0, version)
+                if command[0] == "uv":
+                    return CommandResult("uv", 0, "uv 0.8.0")
+                if command[0] == "python3":
+                    return CommandResult("python3", 0, "Python 3.13.0")
+                if command[0] == "node":
+                    return CommandResult("node", 0)
+                return CommandResult(command[0], 1)
+
+            with (
+                patch("setup_cli.deployments.local.run_command", side_effect=command_result),
+                patch("setup_cli.deployments.local._find_python", return_value="python3"),
+                patch("setup_cli.deployments.local._service", return_value=ordinary),
+            ):
+                before = Path.cwd()
+                _, checks = run_diagnostics(
+                    root,
+                    provider=MagicMock(),
+                    platform_adapter=MagicMock(
+                        identify=MagicMock(return_value=({"supported": True}, ordinary))
+                    ),
+                )
+            pnpm_check = next(check for check in checks if check.check_id == "tool.pnpm")
+            self.assertEqual(pnpm_check.status, Status.PASS)
+            self.assertEqual(pnpm_check.detected_version, "10.33.0")
+            self.assertIn(("pnpm", root), observed_cwds)
+            self.assertEqual(Path.cwd(), before)
 
 
 class OutputAndExitTests(unittest.TestCase):

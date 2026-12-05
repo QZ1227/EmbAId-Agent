@@ -67,7 +67,7 @@ def read_env(
             original_key = match.group(1)
             key = original_key.upper()
             raw = (match.group(2) or "").strip()
-            if not raw or raw.startswith("#"):
+            if not raw:
                 # Keep empty assignments in the interpolation environment. A
                 # defined empty value must not select the ${NAME:-default} fallback.
                 dotenv_variables[original_key] = ""
@@ -122,6 +122,7 @@ def _tool(
     required: bool,
     minimum: str | None = None,
     exact: bool = False,
+    cwd: Path | None = None,
 ) -> CheckResult:
     required_version = f"=={minimum}" if exact else f">={minimum}" if minimum else None
     tool_name = {
@@ -131,7 +132,11 @@ def _tool(
         "tool.uv": "uv",
         "tool.python": "Python",
     }.get(check_id, check_id.removeprefix("tool."))
-    result = run_command(command, timeout=3)
+    result = (
+        run_command(command, timeout=3, cwd=cwd)
+        if cwd is not None
+        else run_command(command, timeout=3)
+    )
     if result.error == "not_found":
         status = Status.FAIL if required else Status.WARNING
         return CheckResult(
@@ -161,8 +166,12 @@ def _tool(
         )
     text = (result.stdout or result.stderr).strip()
     version_line = text.splitlines()[0].strip() if text else ""
-    version_match = re.search(r"\d+(?:\.\d+){0,3}", version_line)
-    version = version_match.group(0) if version_match else ""
+    version_match = re.search(
+        r"(?<!\d)(\d+(?:\.\d+){0,3}(?:(?:[-+][0-9A-Za-z.-]+)|(?:a|b|rc|dev|alpha|beta)[0-9A-Za-z.-]*)?)",
+        version_line,
+        re.IGNORECASE,
+    )
+    version = version_match.group(1) if version_match else ""
     parsed = parse_version(version)
     if parsed is None:
         return CheckResult(
@@ -221,6 +230,39 @@ def _tool(
 
 def _find_python() -> str:
     return shutil.which("python3") or shutil.which("python") or "python3"
+
+
+def _api_venv_python(root: Path) -> Path | None:
+    """Return the API environment interpreter using its Unix or Windows layout."""
+    venv = root / "apps/api/.venv"
+    for candidate in (venv / "bin/python", venv / "Scripts/python.exe"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _python_tool_check(root: Path, minimum: str | None) -> CheckResult:
+    """Check the API interpreter first, falling back to PATH only without a venv."""
+    venv = root / "apps/api/.venv"
+    api_python = _api_venv_python(root)
+    if api_python is not None:
+        return _tool(
+            "tool.python", [str(api_python), "--version"], True, minimum
+        )
+    if venv.exists():
+        required_version = f">={minimum}" if minimum else None
+        return CheckResult(
+            "tool.python",
+            "tool",
+            Status.ERROR,
+            "Could not inspect this tool.",
+            "Check that the API virtual environment is intact.",
+            required=True,
+            required_version=required_version,
+            message_key="tool.execution_error",
+            message_params={"tool": "Python"},
+        )
+    return _tool("tool.python", [_find_python(), "--version"], True, minimum)
 
 
 def _frontend_dependencies(root: Path) -> CheckResult:
@@ -285,10 +327,8 @@ def _frontend_dependencies(root: Path) -> CheckResult:
 
 def _api_dependencies(root: Path) -> CheckResult:
     venv = root / "apps/api/.venv"
-    venv_python = venv / "bin/python"
-    if not venv_python.is_file():
-        venv_python = venv / "Scripts/python.exe"
-    if not venv_python.is_file():
+    venv_python = _api_venv_python(root)
+    if venv_python is None:
         return CheckResult(
             "dependencies.api",
             "dependency",
@@ -313,8 +353,11 @@ def _api_dependencies(root: Path) -> CheckResult:
             message_key="dependencies.api.missing_site_packages",
         )
     script = (
-        "import importlib.machinery,json,sys; "
+        "import importlib.machinery,json,pathlib,sys; "
         "paths=json.loads(sys.argv[1]); "
+        "version=f'python{sys.version_info.major}.{sys.version_info.minor}'; "
+        "paths=[p for p in paths if pathlib.Path(p).parent.name==version or "
+        "(sys.platform=='win32' and pathlib.Path(p).parent.name=='Lib')]; "
         "names=('fastapi','uvicorn','pydantic','sqlalchemy','faiss'); "
         "missing=[n for n in names if importlib.machinery.PathFinder.find_spec(n,paths) is None]; "
         "print(','.join(missing)); sys.exit(bool(missing))"
@@ -392,6 +435,11 @@ def _config_check(
     # Restrict secrets to the process lifetime; they are never attached to a CheckResult.
     api_defaults = _read_api_setting_defaults(env_path.parent / "src/config.py")
     for key, default in api_defaults.items():
+        # API's _clean_env_strings replaces a cleaned string beginning with '#'
+        # with that setting's default. Keep this check local and side-effect free.
+        value = values.get(key)
+        if isinstance(value, str) and value.startswith("#"):
+            values[key] = default
         values.setdefault(key, default)
     missing = [
         key for key in api_defaults if key.endswith("MODEL") and not values.get(key)
@@ -552,9 +600,16 @@ def run_diagnostics(
         [
             _tool("tool.homebrew", ["brew", "--version"], False),
             _tool("tool.node", ["node", "--version"], True, node_min),
-            _tool("tool.pnpm", ["pnpm", "--version"], True, pnpm_exact, exact=True),
+            _tool(
+                "tool.pnpm",
+                ["pnpm", "--version"],
+                True,
+                pnpm_exact,
+                exact=True,
+                cwd=root,
+            ),
             _tool("tool.uv", ["uv", "--version"], True),
-            _tool("tool.python", [_find_python(), "--version"], True, python_min),
+            _python_tool_check(root, python_min),
         ]
     )
     checks.append(_frontend_dependencies(root))
