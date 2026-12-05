@@ -125,8 +125,8 @@ CATALOG = {
         "無法找到所有 API 核心套件。",
     ),
     "dependencies.api.execution_error": (
-        "API dependency inspection could not complete.",
-        "API 依賴檢查執行失敗。",
+        "API dependency probe could not verify package availability.",
+        "API 依賴探測未能確認套件狀態。",
     ),
     "dependencies.api.available": (
         "Core API packages are discoverable.",

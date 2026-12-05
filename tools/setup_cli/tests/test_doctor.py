@@ -315,6 +315,48 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(Path(result.stdout.strip()).resolve(), target.resolve())
             self.assertEqual(Path.cwd(), before)
 
+    def test_relative_path_executable_is_anchored_before_child_cwd_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            origin = Path(directory) / "origin"
+            target = Path(directory) / "target"
+            origin.mkdir()
+            target.mkdir()
+            real_executable = origin / "doctor-probe-real"
+            real_executable.write_text(
+                "#!/bin/sh\nprintf '%s' \"$0\"\n", encoding="utf-8"
+            )
+            real_executable.chmod(0o755)
+            try:
+                (origin / "doctor-probe").symlink_to(real_executable.name)
+            except OSError as error:
+                self.skipTest(f"symlink creation is unavailable: {error}")
+            target_executable = target / "doctor-probe"
+            target_executable.write_text(
+                "#!/bin/sh\nprintf 'target'\n", encoding="utf-8"
+            )
+            target_executable.chmod(0o755)
+
+            code = (
+                "from pathlib import Path; "
+                "from setup_cli.core.commands import run_command; "
+                "import sys; "
+                "result=run_command(['doctor-probe'], cwd=Path(sys.argv[1])); "
+                "print(result.stdout.strip())"
+            )
+            child_env = dict(os.environ, PATH=".")
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", code, str(target)],
+                cwd=origin,
+                env=child_env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            )
+        invoked_path = Path(result.stdout.strip())
+        self.assertEqual(invoked_path.parent.resolve(), origin.resolve())
+        self.assertEqual(invoked_path.name, "doctor-probe")
+
     def test_missing_command(self):
         with patch("setup_cli.core.commands.shutil.which", return_value=None):
             self.assertEqual(run_command(["missing"]).error, "not_found")
@@ -746,7 +788,7 @@ class DependencyTests(unittest.TestCase):
             (root / "apps/api/.venv/lib/python3.13/site-packages").mkdir(parents=True)
             with patch(
                 "setup_cli.deployments.local.run_command",
-                return_value=CommandResult(str(python), 0),
+                return_value=CommandResult(str(python), 0, "\n"),
             ) as command:
                 self.assertEqual(_api_dependencies(root).status, Status.PASS)
                 self.assertIn("-B", command.call_args.args[0])
@@ -757,6 +799,58 @@ class DependencyTests(unittest.TestCase):
                 ),
             ):
                 self.assertEqual(_api_dependencies(root).status, Status.ERROR)
+
+    def test_api_probe_distinguishes_missing_packages_from_execution_errors(self):
+        cases = (
+            (CommandResult("python", 0, "\n"), Status.PASS, 0),
+            (CommandResult("python", 1, "fastapi,faiss\n"), Status.FAIL, 1),
+            (
+                CommandResult("python", 126, "SECRET_STDOUT", "SECRET_STDERR"),
+                Status.ERROR,
+                2,
+            ),
+            (CommandResult("python", None, error="not_found"), Status.ERROR, 2),
+            (CommandResult("python", 2, "unexpected\n"), Status.ERROR, 2),
+            (CommandResult("python", 1, "Traceback: unexpected\n"), Status.ERROR, 2),
+            (
+                CommandResult("python", 1, "fastapi\n", "unexpected warning"),
+                Status.ERROR,
+                2,
+            ),
+            (CommandResult("python", 0, "unexpected output\n"), Status.ERROR, 2),
+        )
+        from setup_cli.locales import localize_check
+
+        for result, expected_status, expected_exit in cases:
+            with self.subTest(result=result):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    python = root / "apps/api/.venv/bin/python"
+                    python.parent.mkdir(parents=True)
+                    python.touch()
+                    (root / "apps/api/.venv/lib/python3.13/site-packages").mkdir(
+                        parents=True
+                    )
+                    with patch(
+                        "setup_cli.deployments.local.run_command", return_value=result
+                    ):
+                        check = _api_dependencies(root)
+
+                self.assertEqual(check.status, expected_status)
+                self.assertEqual(DoctorReport({}, [check]).exit_code, expected_exit)
+                if expected_status == Status.ERROR:
+                    self.assertEqual(check.message_key, "dependencies.api.execution_error")
+                    self.assertNotIn("SECRET", check.message + check.recommendation)
+                    self.assertEqual(
+                        localize_check(check, "en").message,
+                        "API dependency probe could not verify package availability.",
+                    )
+                    self.assertEqual(
+                        localize_check(check, "zh-TW").message,
+                        "API 依賴探測未能確認套件狀態。",
+                    )
+                if expected_status == Status.FAIL:
+                    self.assertEqual(check.message_key, "dependencies.api.incomplete")
 
     def test_api_probe_does_not_accept_packages_from_other_python_site_packages(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -774,7 +868,25 @@ class DependencyTests(unittest.TestCase):
             check = _api_dependencies(root)
         self.assertEqual(check.status, Status.FAIL)
 
-    def test_pnpm_probe_uses_target_root_from_external_working_directory(self):
+    def test_api_probe_accepts_complete_packages_in_selected_site_packages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            venv = root / "apps/api/.venv"
+            python = venv / "bin/python"
+            python.parent.mkdir(parents=True)
+            python.symlink_to(sys.executable)
+            version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+            site_packages = venv / "lib" / version / "site-packages"
+            site_packages.mkdir(parents=True)
+            for name in ("fastapi", "uvicorn", "pydantic", "sqlalchemy", "faiss"):
+                (site_packages / name).mkdir()
+
+            check = _api_dependencies(root)
+
+        self.assertEqual(check.status, Status.PASS)
+        self.assertEqual(DoctorReport({}, [check]).exit_code, 0)
+
+    def test_node_and_pnpm_probes_use_target_root_from_external_working_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "target"
             root.mkdir()
@@ -794,7 +906,8 @@ class DependencyTests(unittest.TestCase):
                 if command[0] == "brew":
                     return CommandResult("brew", None, error="not_found")
                 if command[0] == "node" and "--version" in command:
-                    return CommandResult("node", 0, "v22.0.0")
+                    version = "v22.0.0" if cwd == root else "v18.0.0"
+                    return CommandResult("node", 0, version)
                 if command[0] == "pnpm":
                     # A project shim reports the pinned version only at target root.
                     version = "10.33.0" if cwd == root else "10.32.0"
@@ -804,7 +917,7 @@ class DependencyTests(unittest.TestCase):
                 if command[0] == "python3":
                     return CommandResult("python3", 0, "Python 3.13.0")
                 if command[0] == "node":
-                    return CommandResult("node", 0)
+                    return CommandResult("node", 0 if cwd == root else 1)
                 return CommandResult(command[0], 1)
 
             with (
@@ -821,9 +934,16 @@ class DependencyTests(unittest.TestCase):
                     ),
                 )
             pnpm_check = next(check for check in checks if check.check_id == "tool.pnpm")
+            node_check = next(check for check in checks if check.check_id == "tool.node")
+            frontend_check = next(
+                check for check in checks if check.check_id == "dependencies.frontend"
+            )
             self.assertEqual(pnpm_check.status, Status.PASS)
             self.assertEqual(pnpm_check.detected_version, "10.33.0")
+            self.assertEqual(node_check.status, Status.PASS)
+            self.assertEqual(frontend_check.status, Status.PASS)
             self.assertIn(("pnpm", root), observed_cwds)
+            self.assertIn(("node", root), observed_cwds)
             self.assertEqual(Path.cwd(), before)
 
 
@@ -923,6 +1043,34 @@ class OutputAndExitTests(unittest.TestCase):
         displayed_names = [check["model_name"] for check in payload["checks"]]
         self.assertEqual(displayed_names[:2], ["[local path omitted]"] * 2)
         self.assertEqual(displayed_names[2:], model_names[2:])
+
+    def test_missing_model_recommendation_does_not_leak_absolute_path(self):
+        model_path = "/opt/local/synthetic-user/models/private"
+        check = check_model(model_path, [], "ollama.chat_model", "provider")
+        report = DoctorReport({}, [check])
+        json_output = render_json(report)
+        terminal_output = io.StringIO()
+        render_terminal(
+            report,
+            "en",
+            Console(file=terminal_output, color_system=None, force_terminal=False),
+        )
+
+        self.assertNotIn(model_path, json_output)
+        self.assertNotIn(model_path, terminal_output.getvalue())
+        self.assertIn("[local path omitted]", json_output)
+        self.assertIn("[local path omitted]", terminal_output.getvalue())
+
+        ordinary_check = check_model("llama3:latest", [], "ollama.chat_model", "provider")
+        ordinary_report = DoctorReport({}, [ordinary_check])
+        self.assertIn("llama3:latest", render_json(ordinary_report))
+        ordinary_terminal = io.StringIO()
+        render_terminal(
+            ordinary_report,
+            "en",
+            Console(file=ordinary_terminal, color_system=None, force_terminal=False),
+        )
+        self.assertIn("llama3:latest", ordinary_terminal.getvalue())
 
     def test_localized_keys_are_complete_for_supported_messages(self):
         from setup_cli.locales import CATALOG, localize_check

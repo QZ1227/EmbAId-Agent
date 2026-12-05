@@ -286,7 +286,7 @@ def _frontend_dependencies(root: Path) -> CheckResult:
             for directory, modules in required_modules.values()
         ]
     )
-    result = run_command(["node", "-e", script, payload], timeout=5)
+    result = run_command(["node", "-e", script, payload], timeout=5, cwd=root)
     if result.error == "not_found":
         return CheckResult(
             "dependencies.frontend",
@@ -352,13 +352,14 @@ def _api_dependencies(root: Path) -> CheckResult:
             required=True,
             message_key="dependencies.api.missing_site_packages",
         )
+    names = ("fastapi", "uvicorn", "pydantic", "sqlalchemy", "faiss")
     script = (
         "import importlib.machinery,json,pathlib,sys; "
         "paths=json.loads(sys.argv[1]); "
         "version=f'python{sys.version_info.major}.{sys.version_info.minor}'; "
         "paths=[p for p in paths if pathlib.Path(p).parent.name==version or "
         "(sys.platform=='win32' and pathlib.Path(p).parent.name=='Lib')]; "
-        "names=('fastapi','uvicorn','pydantic','sqlalchemy','faiss'); "
+        f"names={names!r}; "
         "missing=[n for n in names if importlib.machinery.PathFinder.find_spec(n,paths) is None]; "
         "print(','.join(missing)); sys.exit(bool(missing))"
     )
@@ -374,17 +375,7 @@ def _api_dependencies(root: Path) -> CheckResult:
         ],
         timeout=8,
     )
-    if result.error == "not_found":
-        return CheckResult(
-            "dependencies.api",
-            "dependency",
-            Status.FAIL,
-            "The API virtual environment interpreter is missing.",
-            "Run `uv sync --frozen --extra dev` from apps/api, then rerun the doctor.",
-            required=True,
-            message_key="dependencies.api.missing_interpreter",
-        )
-    if result.error or result.timed_out:
+    if result.error or result.timed_out or result.returncode is None:
         return CheckResult(
             "dependencies.api",
             "dependency",
@@ -393,7 +384,16 @@ def _api_dependencies(root: Path) -> CheckResult:
             required=True,
             message_key="dependencies.api.execution_error",
         )
-    if result.returncode != 0:
+    output = result.stdout.strip()
+    missing = output.split(",") if output else []
+    confirmed_missing = (
+        result.returncode == 1
+        and not result.stderr.strip()
+        and bool(missing)
+        and len(set(missing)) == len(missing)
+        and all(name in names for name in missing)
+    )
+    if confirmed_missing:
         return CheckResult(
             "dependencies.api",
             "dependency",
@@ -402,6 +402,19 @@ def _api_dependencies(root: Path) -> CheckResult:
             "Run `uv sync --frozen --extra dev` from apps/api, then rerun the doctor.",
             required=True,
             message_key="dependencies.api.incomplete",
+        )
+    if (
+        result.returncode != 0
+        or result.stdout not in ("\n", "\r\n")
+        or result.stderr.strip()
+    ):
+        return CheckResult(
+            "dependencies.api",
+            "dependency",
+            Status.ERROR,
+            "API dependency inspection could not complete.",
+            required=True,
+            message_key="dependencies.api.execution_error",
         )
     return CheckResult(
         "dependencies.api",
@@ -599,7 +612,7 @@ def run_diagnostics(
     checks.extend(
         [
             _tool("tool.homebrew", ["brew", "--version"], False),
-            _tool("tool.node", ["node", "--version"], True, node_min),
+            _tool("tool.node", ["node", "--version"], True, node_min, cwd=root),
             _tool(
                 "tool.pnpm",
                 ["pnpm", "--version"],

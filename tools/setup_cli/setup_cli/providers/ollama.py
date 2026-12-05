@@ -143,7 +143,7 @@ def check_model(
         category,
         Status.FAIL,
         "Configured model is not downloaded.",
-        f"Run `ollama pull {model}` when ready.",
+        "Download the configured model with Ollama when ready.",
         required=True,
         model_name=model,
         message_key="ollama.model.missing",

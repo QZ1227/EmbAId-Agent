@@ -20,9 +20,10 @@ absent. An existing but unusable API environment is reported as an error rather 
 different Python. Doctor does not search for or download uv-managed Python installations.
 
 The Node.js, Python, and pnpm checks retain prerelease suffixes in detected versions. Prerelease
-builds do not satisfy the stable minimum or exact pnpm version requirement. The pnpm version probe
-runs with the resolved repository root as its working directory so project shims use the target
-project context; Corepack network access remains disabled.
+builds do not satisfy the stable minimum or exact pnpm version requirement. Node.js version checks,
+the pnpm version check, and frontend dependency probes run with the resolved repository root as
+their working directory so project shims use the target project context; Corepack network access
+remains disabled.
 
 Prepare this standalone environment once from the repository root. It does not use the API virtual
 environment:
@@ -41,9 +42,11 @@ uv run --project tools/setup_cli --no-sync python -B -m setup_cli.doctor --lang 
 uv run --project tools/setup_cli --no-sync python -B -m setup_cli.doctor --help
 ```
 
-`--lang` accepts `en` or `zh-TW`; `--format` accepts `text` or `json`. Doctor does not sync
-dependencies, install tools, start/stop services, download models, infer with models, or change
-`.env`. The one-time `uv sync` is environment preparation and writes the isolated CLI environment.
+`--lang` accepts `en` or `zh-TW`; `--format` accepts `text` or `json`. Doctor itself does not
+actively modify project files, install tools, sync dependencies, download models, or start/stop
+services. The one-time `uv sync` is separate environment preparation and writes the isolated CLI
+environment. Python startup and external executables may have their own side effects; Doctor is not
+a system sandbox and cannot guarantee that the whole system remains unchanged.
 
 ### Status and exit codes
 
@@ -113,14 +116,16 @@ Frontend dependency checks resolve representative local workspace packages witho
 anything. API dependency checks use `PathFinder` against the existing API virtual environment and
 restrict Unix package discovery to the selected interpreter's Python major/minor site-packages (or
 the Windows venv `Lib/site-packages` directory). They do not import package code, evaluate `.pth`
-files, or prove transitive/runtime compatibility. The
+files, or prove transitive/runtime compatibility. They report missing dependencies only after a
+completed probe confirms them; probe execution failures are reported as errors. The
 Ollama URL must be HTTP(S) loopback; proxy use and redirects are disabled. Ollama tags confirm only
 an exact normalized model name/tag match. `/health` is liveness only, and the dashboard/Ollama/API
 checks do not establish full application readiness.
 
 Use `-B` (or `PYTHONDONTWRITEBYTECODE=1`) for the doctor process and its API probe to prevent
-`__pycache__` writes. Running `uv sync` is separate environment preparation and creates the CLI
-virtual environment. The doctor does not remove or modify existing files.
+`__pycache__` writes by those Python processes. This does not sandbox Python startup or external
+executables. Running `uv sync` is separate environment preparation and creates the CLI virtual
+environment.
 
 Run tests with the prepared environment:
 
@@ -149,8 +154,8 @@ Python 版本檢查會優先使用 `apps/api/.venv` 內的解譯器，與 API �
 會回報錯誤，不會用其他 Python 掩蓋問題。Doctor 不搜尋或下載 uv 管理的 Python 安裝。
 
 Node.js、Python 與 pnpm 診斷會保留偵測版本中的 prerelease 後綴；prerelease 不符合正式版最低
-需求或 pnpm 的精確版本要求。pnpm 版本探測會以解析後的 repository root 作為工作目錄，使專案 shim
-依目標專案環境執行；Corepack 網路存取仍維持停用。
+需求或 pnpm 的精確版本要求。Node.js 版本、pnpm 版本及前端依賴探測會以解析後的 repository root
+作為工作目錄，使專案 shim 依目標專案環境執行；Corepack 網路存取仍維持停用。
 
 在 repository 根目錄建立獨立的 Doctor 環境；它不會使用 API 虛擬環境：
 
@@ -168,7 +173,7 @@ uv run --project tools/setup_cli --no-sync python -B -m setup_cli.doctor --lang 
 uv run --project tools/setup_cli --no-sync python -B -m setup_cli.doctor --help
 ```
 
-`--lang` 支援 `en`、`zh-TW`；`--format` 支援 `text`、`json`。Doctor 不會同步依賴、安裝工具、啟停服務、下載或推論模型，也不會修改 `.env`。第一次執行的 `uv sync` 是獨立環境準備步驟，會建立 CLI 虛擬環境。
+`--lang` 支援 `en`、`zh-TW`；`--format` 支援 `text`、`json`。Doctor 本身不會主動修改專案檔案、安裝工具、同步依賴、下載模型或啟停服務，也不會修改 `.env`。第一次執行的 `uv sync` 是獨立環境準備步驟，會建立 CLI 虛擬環境。Python 啟動環境與外部執行檔可能有自身副作用；Doctor 不是系統沙盒，無法保證整個系統完全沒有副作用。
 
 ### 診斷狀態與 Exit Code
 
@@ -231,11 +236,13 @@ API 專屬型別驗證及其他設定不在此診斷子集；
 前端依賴檢查只解析代表性的本機 workspace 套件，不安裝依賴。API 依賴檢查以 `PathFinder` 在既有
 API 虛擬環境中查找套件；Unix 僅搜尋所選解譯器相同 Python 主次版本的 site-packages，Windows 使用
 venv 的 `Lib/site-packages`。它不匯入套件程式碼、不執行 `.pth` 檔，也不保證轉接依賴或執行階段相容性。
+只有探測正常完成並確認套件缺失時才回報依賴缺失；探測執行失敗會回報錯誤。
 Ollama URL 僅接受 HTTP(S) loopback，停用 proxy 並拒絕 redirect。模型檢查只比對 Ollama tags 的正規化
 模型名稱與 tag。`/health` 僅代表存活狀態；服務檢查不代表應用程式完整就緒。
 
-使用 `-B`（或 `PYTHONDONTWRITEBYTECODE=1`）執行 Doctor 與 API 探測，避免產生 `__pycache__`。
-`uv sync` 是另一個環境準備步驟，會建立 CLI 虛擬環境。Doctor 不會刪除或修改既有檔案。
+使用 `-B`（或 `PYTHONDONTWRITEBYTECODE=1`）執行 Doctor 與 API 探測，避免這些 Python 程序寫入
+`__pycache__`。這不會將 Python 啟動環境或外部執行檔限制在沙盒中。`uv sync` 是另一個環境準備步驟，
+會建立 CLI 虛擬環境。
 
 使用已準備好的環境執行測試：
 

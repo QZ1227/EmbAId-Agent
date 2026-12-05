@@ -64,6 +64,9 @@ def run_command(
     executable = shutil.which(command[0])
     if executable is None:
         return CommandResult(command[0], None, error="not_found")
+    # Anchor relative PATH results before Popen changes into the child cwd.
+    # abspath preserves a Corepack shim symlink instead of resolving its target.
+    executable = os.path.abspath(executable)
     try:
         process = subprocess.Popen(
             [executable, *command[1:]],
