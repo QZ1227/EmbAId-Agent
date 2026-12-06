@@ -2,7 +2,6 @@
 
 import { useState } from "react";
 
-import { IconTrash } from "@/components/icons";
 import { PageHeader, RequireProject } from "@/components/page";
 import {
   Button,
@@ -10,27 +9,23 @@ import {
   CardBody,
   CardHeader,
   Field,
-  IconButton,
   InlineNotice,
   InlineSuccess,
   Input,
-  LoadingBlock,
   Select,
-  StateBlock,
   Tabs,
 } from "@/components/ui";
-import { useAuth } from "@/lib/auth/context";
 import type { ChatProvider, EmbeddingProvider, Project } from "@/lib/api/types";
 import { CHAT_PROVIDER_OPTIONS, EMBEDDING_PROVIDER_OPTIONS, useApiHealth } from "@/lib/providers";
-import { errorMessage, useAsyncData } from "@/lib/hooks";
+import { errorMessage } from "@/lib/hooks";
 import { useI18n, type TranslateFn } from "@/lib/i18n";
 import { useProjects } from "@/lib/project-context";
+import { Webhooks } from "./webhooks";
 
 type Tab = "general" | "webhooks";
 
 function General({ project, t }: { project: Project; t: TranslateFn }) {
-  const { api } = useAuth();
-  const { reload, remove } = useProjects();
+  const { update, remove } = useProjects();
   const [name, setName] = useState(project.name);
   const [chatProvider, setChatProvider] = useState<ChatProvider>(project.chat_provider);
   const [embeddingProvider, setEmbeddingProvider] = useState<EmbeddingProvider>(
@@ -60,13 +55,25 @@ function General({ project, t }: { project: Project; t: TranslateFn }) {
   const [staleness, setStaleness] = useState(project.staleness_days);
   const [systemPrompt, setSystemPrompt] = useState(project.system_prompt ?? "");
   const [saved, setSaved] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
+  const draftMatchesProject = name === project.name
+    && chatProvider === project.chat_provider
+    && chatModel === project.chat_model
+    && embeddingProvider === project.embedding_provider
+    && embeddingModel === project.embedding_model
+    && threshold === project.confidence_threshold
+    && staleness === project.staleness_days
+    && systemPrompt === (project.system_prompt ?? "");
+
   async function save() {
     setBusy(true);
+    setSaved(false);
+    setSaveError(null);
     try {
-      await api.projects.update(project.id, {
+      const updated = await update(project.id, {
         name: name.trim() || project.name,
         chat_provider: chatProvider,
         chat_model: chatModel.trim() || project.chat_model,
@@ -76,8 +83,12 @@ function General({ project, t }: { project: Project; t: TranslateFn }) {
         staleness_days: staleness,
         system_prompt: systemPrompt || null,
       });
+      setName((current) => current === name ? updated.name : current);
+      setChatModel((current) => current === chatModel ? updated.chat_model : current);
+      setEmbeddingModel((current) => current === embeddingModel ? updated.embedding_model : current);
       setSaved(true);
-      await reload();
+    } catch (err) {
+      setSaveError(errorMessage(t, err));
     } finally {
       setBusy(false);
     }
@@ -193,7 +204,10 @@ function General({ project, t }: { project: Project; t: TranslateFn }) {
             onChange={(e) => setSystemPrompt(e.target.value)}
           />
         </Field>
-        {saved && <InlineSuccess>{t("settings.generalSaved")}</InlineSuccess>}
+        <div role="status">
+          {saved && draftMatchesProject && <InlineSuccess>{t("settings.generalSaved")}</InlineSuccess>}
+        </div>
+        {saveError && <div role="alert"><InlineNotice>{saveError}</InlineNotice></div>}
         <Button variant="primary" loading={busy} onClick={() => void save()}>
           {t("common.save")}
         </Button>
@@ -208,96 +222,6 @@ function General({ project, t }: { project: Project; t: TranslateFn }) {
         </Button>
       </CardBody>
     </Card>
-    </div>
-  );
-}
-
-function Webhooks({ projectId, t }: { projectId: string; t: TranslateFn }) {
-  const { api } = useAuth();
-  const { data, loading, error, reload } = useAsyncData(() => api.webhooks.list(projectId), [projectId]);
-  const [url, setUrl] = useState("");
-  const [secret, setSecret] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-
-  async function create() {
-    setNotice(null);
-    try {
-      const created = await api.webhooks.create(projectId, {
-        url,
-        subscribed_events: ["document.indexed", "knowledge_gap.created"],
-      });
-      setSecret(created.secret);
-      setUrl("");
-      reload();
-    } catch (err) {
-      setNotice(errorMessage(t, err));
-    }
-  }
-
-  return (
-    <div className="stack">
-      <Card>
-        <CardHeader title={t("settings.addWebhook")} />
-        <CardBody>
-          <Field label={t("settings.webhookUrl")}>
-            <Input
-              value={url}
-              placeholder={t("settings.webhookUrlPlaceholder")}
-              onChange={(e) => setUrl(e.target.value)}
-            />
-          </Field>
-          {notice && <InlineNotice>{notice}</InlineNotice>}
-          <Button variant="primary" disabled={!url.trim()} onClick={() => void create()}>
-            {t("settings.addWebhook")}
-          </Button>
-          {secret && (
-            <div className="key-reveal">
-              <strong>{t("settings.webhookSecretTitle")}</strong>
-              <InlineNotice>{t("settings.webhookSecretOnce")}</InlineNotice>
-              <pre className="code-block">{secret}</pre>
-            </div>
-          )}
-        </CardBody>
-      </Card>
-
-      <Card>
-        <CardHeader title={t("settings.webhooks")} />
-        <CardBody>
-          {loading ? (
-            <LoadingBlock label={t("common.loading")} />
-          ) : error ? (
-            <StateBlock title={t("common.loadFailed")} text={errorMessage(t, error)} />
-          ) : !data || data.length === 0 ? (
-            <StateBlock title={t("settings.noWebhooks")} />
-          ) : (
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>URL</th>
-                  <th>{t("settings.events")}</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                {data.map((hook) => (
-                  <tr key={hook.id}>
-                    <td>{hook.url}</td>
-                    <td>{hook.subscribed_events.join(", ")}</td>
-                    <td className="row-actions">
-                      <Button size="sm" onClick={() => void api.webhooks.test(hook.id)}>
-                        {t("settings.testWebhook")}
-                      </Button>
-                      <IconButton type="button" label={t("common.delete")} onClick={() => void api.webhooks.remove(hook.id).then(reload)}>
-                        <IconTrash size={17} aria-hidden="true" />
-                      </IconButton>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </CardBody>
-      </Card>
     </div>
   );
 }
@@ -341,8 +265,8 @@ function ProjectSettings({
           { value: "webhooks", label: t("settings.tabWebhooks") },
         ]}
       />
-      {tab === "general" && current && <General project={current} t={t} />}
-      {tab === "webhooks" && <Webhooks projectId={projectId} t={t} />}
+      {tab === "general" && current && <General key={current.id} project={current} t={t} />}
+      {tab === "webhooks" && <Webhooks key={projectId} projectId={projectId} />}
     </>
   );
 }

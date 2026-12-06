@@ -3,7 +3,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { useAuth } from "@/lib/auth/context";
-import type { Project, ProjectCreateBody } from "@/lib/api/types";
+import type { Project, ProjectCreateBody, ProjectUpdateBody } from "@/lib/api/types";
 
 const STORAGE_KEY = "embaid.project";
 
@@ -17,6 +17,7 @@ interface ProjectContextValue {
   reload: () => Promise<void>;
   create: (body: ProjectCreateBody) => Promise<Project>;
   rename: (id: string, name: string) => Promise<void>;
+  update: (id: string, body: ProjectUpdateBody) => Promise<Project>;
   remove: (id: string) => Promise<void>;
 }
 
@@ -69,6 +70,15 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
     [api, load, setCurrentId],
   );
 
+  const update = useCallback(
+    async (id: string, body: ProjectUpdateBody) => {
+      const updated = await api.projects.update(id, body);
+      setProjects((previous) => previous.map((project) => project.id === id ? updated : project));
+      return updated;
+    },
+    [api],
+  );
+
   const rename = useCallback(
     async (id: string, name: string) => {
       await api.projects.update(id, { name });
@@ -95,8 +105,8 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
   );
 
   const value = useMemo<ProjectContextValue>(
-    () => ({ projects, current, currentId, loading, error, setCurrentId, reload: load, create, rename, remove }),
-    [projects, current, currentId, loading, error, setCurrentId, load, create, rename, remove],
+    () => ({ projects, current, currentId, loading, error, setCurrentId, reload: load, create, rename, update, remove }),
+    [projects, current, currentId, loading, error, setCurrentId, load, create, rename, update, remove],
   );
 
   return <ProjectContext.Provider value={value}>{children}</ProjectContext.Provider>;
