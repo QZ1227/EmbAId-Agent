@@ -193,6 +193,7 @@ function Studio({ projectId, t, locale }: { projectId: string; t: TranslateFn; l
                 value={config.accent_color}
                 maxLength={7}
                 spellCheck={false}
+                aria-label={t("widget.accentColorHex")}
                 onChange={(e) => set("accent_color", e.target.value.trim())}
               />
             </div>
@@ -232,6 +233,7 @@ function Studio({ projectId, t, locale }: { projectId: string; t: TranslateFn; l
                   <Input
                     value={q}
                     placeholder={t("widget.questionPlaceholder")}
+                    aria-label={t("widget.suggestedQuestionLabel", { index: i + 1 })}
                     onChange={(e) =>
                       set(
                         "suggested_questions",

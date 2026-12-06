@@ -1,6 +1,8 @@
 "use client";
 
 import {
+  cloneElement,
+  isValidElement,
   useEffect,
   useId,
   useLayoutEffect,
@@ -273,20 +275,49 @@ export function Field({
   error?: ReactNode;
   children: ReactNode;
 }) {
+  const id = useId();
+  const control = isValidElement<InputHTMLAttributes<HTMLInputElement>>(children)
+    && (children.type === Input || children.type === Select || children.type === Textarea
+      || children.type === "input" || children.type === "select" || children.type === "textarea")
+    && children.props.type !== "hidden"
+    ? children : null;
+  const controlId = control ? control.props.id ?? htmlFor ?? `${id}-control` : htmlFor;
+  const labelId = `${id}-label`;
+  const hintId = hint ? `${id}-hint` : undefined;
+  const errorId = error ? `${id}-error` : undefined;
+  const description = [hintId, errorId].filter(Boolean).join(" ") || undefined;
+  const group = Boolean(label && !controlId);
+  const labelContent = (
+    <>
+      {label}
+      {optional ? <span className={styles.optional}>{optional}</span> : null}
+    </>
+  );
+
   return (
-    <div className={styles.field}>
+    <div
+      className={styles.field}
+      role={group ? "group" : undefined}
+      aria-labelledby={group ? labelId : undefined}
+      aria-describedby={group ? description : undefined}
+    >
       {label ? (
         <div className={styles.titleWithInfo}>
-          <label className={styles.label} htmlFor={htmlFor}>
-            {label}
-            {optional ? <span className={styles.optional}>{optional}</span> : null}
-          </label>
+          {controlId ? (
+            <label className={styles.label} htmlFor={controlId}>{labelContent}</label>
+          ) : (
+            <span className={styles.label} id={labelId}>{labelContent}</span>
+          )}
           {info ? <InfoHint>{info}</InfoHint> : null}
         </div>
       ) : null}
-      {children}
-      {hint ? <span className={styles.hint}>{hint}</span> : null}
-      {error ? <span className={styles.fieldError}>{error}</span> : null}
+      {control ? cloneElement(control, {
+        id: controlId,
+        "aria-describedby": control.props["aria-describedby"] ?? description,
+        "aria-invalid": control.props["aria-invalid"] ?? (error ? true : undefined),
+      }) : children}
+      {hint ? <span className={styles.hint} id={hintId}>{hint}</span> : null}
+      {error ? <span className={styles.fieldError} id={errorId}>{error}</span> : null}
     </div>
   );
 }
