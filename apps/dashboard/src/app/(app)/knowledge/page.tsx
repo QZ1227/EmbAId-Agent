@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   IconChevronDown,
@@ -38,6 +38,8 @@ import type { DocumentSummary, Source, Tag } from "@/lib/api/types";
 import { formatDateTime, formatNumber } from "@/lib/format";
 import { errorMessage, useAsyncData, usePoll } from "@/lib/hooks";
 import { useI18n, type Locale, type TranslateFn } from "@/lib/i18n";
+import { LAUNCH_CHANGED_EVENT } from "@/lib/launch";
+import { CrawlProgress, DEFAULT_CRAWL_PAGES, MAX_CRAWL_PAGES, parseCrawlPageLimit } from "./crawl-progress";
 import { SourceStatus } from "./source-status";
 
 const UPLOAD_ACCEPT =
@@ -490,7 +492,8 @@ function DropZone({
   const [dragover, setDragover] = useState(false);
   const [showWeb, setShowWeb] = useState(false);
   const [url, setUrl] = useState("");
-  const [maxPages, setMaxPages] = useState(25);
+  const [maxPages, setMaxPages] = useState(String(DEFAULT_CRAWL_PAGES));
+  const [maxPagesError, setMaxPagesError] = useState(false);
   const [crawling, setCrawling] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -512,12 +515,18 @@ function DropZone({
 
   async function startCrawl() {
     if (!url.trim()) return;
+    const limit = parseCrawlPageLimit(maxPages);
+    if (limit === null) {
+      setMaxPagesError(true);
+      return;
+    }
+    setMaxPagesError(false);
     setCrawling(true);
     setNotice(null);
     try {
       await api.sources.create(projectId, {
         type: "url_crawl",
-        config: { url: url.trim(), max_pages: maxPages },
+        config: { url: url.trim(), max_pages: limit },
       });
       setUrl("");
       setShowWeb(false);
@@ -532,6 +541,8 @@ function DropZone({
 
   return (
     <div
+      id="knowledge-import"
+      tabIndex={-1}
       className={dragover ? "kb-dropzone is-dragover" : "kb-dropzone"}
       onDragOver={(e) => {
         e.preventDefault();
@@ -592,13 +603,27 @@ function DropZone({
             <Field label={t("knowledge.crawlUrl")}>
               <Input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://" />
             </Field>
-            <Field label={t("knowledge.maxPages")}>
+            <Field
+              label={t("knowledge.maxPages")}
+              htmlFor="crawl-max-pages"
+              hint={<span id="crawl-max-pages-hint">{t("knowledge.maxPagesHint", {
+                defaultCount: DEFAULT_CRAWL_PAGES, max: MAX_CRAWL_PAGES,
+              })}</span>}
+              error={maxPagesError && <span id="crawl-max-pages-error" role="alert">
+                {t("knowledge.maxPagesInvalid", { max: MAX_CRAWL_PAGES })}
+              </span>}
+            >
               <Input
-                type="number"
-                min="1"
-                max="500"
+                id="crawl-max-pages"
+                inputMode="numeric"
+                placeholder={String(DEFAULT_CRAWL_PAGES)}
                 value={maxPages}
-                onChange={(e) => setMaxPages(Math.max(1, Number(e.target.value) || 1))}
+                aria-invalid={maxPagesError}
+                aria-describedby={maxPagesError ? "crawl-max-pages-error" : "crawl-max-pages-hint"}
+                onChange={(e) => {
+                  setMaxPages(e.target.value);
+                  setMaxPagesError(false);
+                }}
               />
             </Field>
           </div>
@@ -766,7 +791,17 @@ function SourceRow({
       <td className="kb-num">{formatNumber(tokenTotal, locale)}</td>
       <td>
         <SourceStatus status={source.status} lastError={source.last_error} locale={locale}>
-          <IngestStatus status={source.status} t={t} />
+          {source.progress ? (
+            <>
+              {source.status === "failed" && <IngestStatus status={source.status} t={t} />}
+              <CrawlProgress
+                progress={source.progress}
+                sourceReady={source.status === "ready"}
+                locale={locale}
+                t={t}
+              />
+            </>
+          ) : <IngestStatus status={source.status} t={t} />}
         </SourceStatus>
       </td>
       <td className="kb-actions-cell">
@@ -776,7 +811,7 @@ function SourceRow({
             className="kb-icon-btn"
             title={t("knowledge.reindex")}
             aria-label={t("knowledge.reindex")}
-            disabled={busy}
+            disabled={busy || (source.type === "url_crawl" && isPending(source.status))}
             onClick={onReindex}
           >
             <IconRefresh size={16} />
@@ -824,7 +859,7 @@ function KnowledgeBase({
   const pending =
     Boolean(sourcesQ.data?.some((s) => isPending(s.status))) ||
     Boolean(docsQ.data?.some((d) => isPending(d.status)));
-  usePoll(pending, reload);
+  usePoll(pending, reload, 1500);
 
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState<Set<string>>(new Set());
@@ -839,6 +874,11 @@ function KnowledgeBase({
   const sources = useMemo(() => sourcesQ.data ?? [], [sourcesQ.data]);
   const documents = useMemo(() => docsQ.data ?? [], [docsQ.data]);
   const tags = useMemo(() => tagsQ.data ?? [], [tagsQ.data]);
+  const hasKnowledge = documents.length > 0;
+  const hasIndexedKnowledge = documents.some((doc) => doc.status === "ready");
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent(LAUNCH_CHANGED_EVENT, { detail: { projectId } }));
+  }, [projectId, hasKnowledge, hasIndexedKnowledge]);
 
   const sourceTypeById = useMemo(() => {
     const map = new Map<string, string>();
@@ -959,7 +999,7 @@ function KnowledgeBase({
 
       <Card>
         <CardHeader
-          title={t("knowledge.documentList")}
+          title={<span id="knowledge-documents" tabIndex={-1}>{t("knowledge.documentList")}</span>}
           action={
             <div className="kb-toolbar">
               {typeOptions.length > 0 && (

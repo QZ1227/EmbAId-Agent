@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 from urllib.parse import urldefrag, urljoin, urlsplit
@@ -24,6 +25,7 @@ from .crawl_errors import (
 
 USER_AGENT = "EmbAId-Agent-Ingest/0.1 (+https://github.com/ShiYu0318/EmbAId-Agent)"
 DEFAULT_MAX_PAGES = 25
+MAX_CRAWL_PAGES = 500
 DEFAULT_DELAY_SECONDS = 0.5
 DEFAULT_TIMEOUT_SECONDS = 20.0
 MIN_STATIC_TEXT_CHARS = 200
@@ -317,6 +319,12 @@ async def load_robots(
     return RobotsPolicy(parser=parser, user_agent=user_agent)
 
 
+def crawl_page_limit(value: object = DEFAULT_MAX_PAGES) -> int:
+    if type(value) is not int or not 1 <= value <= MAX_CRAWL_PAGES:
+        raise CrawlFailure(f"max_pages must be an integer between 1 and {MAX_CRAWL_PAGES}")
+    return value
+
+
 async def crawl_site(
     start_url: str,
     max_pages: int = DEFAULT_MAX_PAGES,
@@ -324,6 +332,7 @@ async def crawl_site(
     fetcher: PageFetcher | None = None,
     respect_robots: bool = True,
     allow_render: bool = True,
+    on_progress: Callable[[int, int, str | None], Awaitable[None]] | None = None,
 ) -> list[FetchedPage]:
     if max_pages <= 0:
         return []
@@ -338,12 +347,18 @@ async def crawl_site(
     queue: list[str] = [start]
     seen: set[str] = {start}
     pages: list[FetchedPage] = []
+    failed = 0
+    last_error: str | None = None
 
     while queue and len(pages) < max_pages:
         url = queue.pop(0)
         if not robots.allows(url):
             if url == start:
                 raise RobotsDeniedError()
+            failed += 1
+            last_error = str(RobotsDeniedError())
+            if on_progress is not None:
+                await on_progress(len(pages), failed, last_error)
             continue
 
         if pages and polite_delay > 0:
@@ -351,16 +366,22 @@ async def crawl_site(
 
         try:
             page = await fetch_page(url, fetcher=active, allow_render=allow_render)
-        except CrawlFailure:
+        except FetchError as exc:
             if url == start:
-                raise
-            continue
-        except FetchError:
-            if url == start:
+                if isinstance(exc, CrawlFailure):
+                    raise
                 raise CrawlFailure(GENERIC_FETCH_FAILURE_MESSAGE) from None
+            failed += 1
+            last_error = (
+                str(exc) if isinstance(exc, CrawlFailure) else GENERIC_FETCH_FAILURE_MESSAGE
+            )
+            if on_progress is not None:
+                await on_progress(len(pages), failed, last_error)
             continue
 
         pages.append(page)
+        if on_progress is not None:
+            await on_progress(len(pages), failed, last_error)
 
         for link in page.links:
             if len(seen) >= max_pages * 10:

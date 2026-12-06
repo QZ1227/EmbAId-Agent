@@ -2,15 +2,17 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, File, Form, UploadFile, status
-from pydantic import BaseModel, Field
-from sqlalchemy import select
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select, update
 
-from ...db.models import Document, IngestionSource
-from ...ingestion import jobs
+from ...db.models import CrawlProgress, Document, IngestionSource
+from ...ingestion import crawl_progress, jobs
+from ...ingestion.crawl_errors import CrawlFailure
+from ...ingestion.web import DEFAULT_MAX_PAGES, crawl_page_limit
 from ...security.outbound import UnsafeUrlError, check_url
 from ...storage import get_storage
 from ..deps import CurrentUser, SessionDep, owned_project
-from ..errors import ApiError, NotFound
+from ..errors import ApiError, Conflict, NotFound
 from .documents import purge_document
 
 router = APIRouter(prefix="/v1", tags=["ingestion"])
@@ -33,6 +35,18 @@ class SourceCreate(BaseModel):
     schedule: str | None = Field(default=None, max_length=40)
 
 
+class CrawlProgressPayload(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    phase: Literal["crawling", "indexing", "finished"]
+    pages_fetched: int
+    pages_failed: int
+    page_error: str | None
+    documents_total: int
+    documents_indexed: int
+    documents_failed: int
+
+
 class SourcePayload(BaseModel):
     id: str
     project_id: str
@@ -43,9 +57,10 @@ class SourcePayload(BaseModel):
     last_run_at: datetime | None
     last_error: str | None
     created_at: datetime
+    progress: CrawlProgressPayload | None = None
 
 
-def _payload(source: IngestionSource) -> SourcePayload:
+def _payload(source: IngestionSource, progress: CrawlProgress | None = None) -> SourcePayload:
     return SourcePayload(
         id=source.id,
         project_id=source.project_id,
@@ -56,6 +71,7 @@ def _payload(source: IngestionSource) -> SourcePayload:
         last_run_at=source.last_run_at,
         last_error=source.last_error,
         created_at=source.created_at,
+        progress=CrawlProgressPayload.model_validate(progress) if progress else None,
     )
 
 
@@ -75,6 +91,11 @@ def _validate_config(source_type: str, config: dict[str, Any]) -> None:
             check_url(url)
         except UnsafeUrlError as exc:
             raise ApiError(f"source url rejected: {exc}") from exc
+    if source_type == "url_crawl":
+        try:
+            crawl_page_limit(config.get("max_pages", DEFAULT_MAX_PAGES))
+        except CrawlFailure as exc:
+            raise ApiError(str(exc)) from exc
     if source_type == "notion" and not config.get("token"):
         raise ApiError("notion sources require a token in config")
     if source_type == "google_docs" and not config.get("document_ids"):
@@ -128,16 +149,18 @@ async def list_sources(
 ) -> list[SourcePayload]:
     project = await owned_project(session, user, project_id)
     result = await session.execute(
-        select(IngestionSource)
+        select(IngestionSource, CrawlProgress)
+        .outerjoin(CrawlProgress, CrawlProgress.source_id == IngestionSource.id)
         .where(IngestionSource.project_id == project.id)
         .order_by(IngestionSource.created_at.desc())
     )
-    return [_payload(source) for source in result.scalars().all()]
+    return [_payload(source, progress) for source, progress in result.all()]
 
 
 @router.get("/sources/{source_id}", response_model=SourcePayload)
 async def get_source(source_id: str, session: SessionDep, user: CurrentUser) -> SourcePayload:
-    return _payload(await _owned_source(session, user, source_id))
+    source = await _owned_source(session, user, source_id)
+    return _payload(source, await session.get(CrawlProgress, source_id))
 
 
 @router.delete("/sources/{source_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -146,6 +169,7 @@ async def delete_source(source_id: str, session: SessionDep, user: CurrentUser) 
     result = await session.execute(select(Document).where(Document.source_id == source.id))
     for document in result.scalars().all():
         await purge_document(session, document)
+    await crawl_progress.reset(session, source_id)
     await session.delete(source)
     await session.commit()
 
@@ -155,7 +179,21 @@ async def reindex_source(
     source_id: str, session: SessionDep, user: CurrentUser, background: BackgroundTasks
 ) -> SourcePayload:
     source = await _owned_source(session, user, source_id)
-    source.status = "pending"
+    if source.type == "url_crawl":
+        updated = await session.execute(
+            update(IngestionSource)
+            .where(
+                IngestionSource.id == source_id,
+                IngestionSource.status.not_in({"pending", "processing"}),
+            )
+            .values(status="pending", last_error=None)
+            .returning(IngestionSource.id)
+        )
+        if updated.scalar_one_or_none() is None:
+            raise Conflict("This crawl is already running.")
+        await crawl_progress.reset(session, source_id)
+    else:
+        source.status = "pending"
     await session.commit()
     await session.refresh(source)
 

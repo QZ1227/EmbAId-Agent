@@ -72,6 +72,16 @@ export interface ApiKeyCreateParams {
   rate_limit_per_minute?: number;
 }
 
+export interface CrawlProgress {
+  phase: "crawling" | "indexing" | "finished";
+  pages_fetched: number;
+  pages_failed: number;
+  page_error?: string | null;
+  documents_total: number;
+  documents_indexed: number;
+  documents_failed: number;
+}
+
 export interface Source {
   id: string;
   project_id: string;
@@ -82,6 +92,7 @@ export interface Source {
   last_run_at: Timestamp | null;
   last_error: string | null;
   created_at: Timestamp;
+  progress?: CrawlProgress | null;
 }
 
 export interface SourceCreateParams {
