@@ -62,7 +62,7 @@ describe("Embed deployment", () => {
     mocks.verify.mockImplementation((_projectId: string, key: string) =>
       key === SAVED_KEY
         ? Promise.resolve(KEY)
-        : Promise.reject(new ApiError(404, "not_found", "invalid")),
+        : Promise.reject(new ApiError(404, "invalid_publishable_key", "invalid")),
     );
     page();
     enterKey("pub_invalid");
@@ -93,12 +93,27 @@ describe("Embed deployment", () => {
 
   it("removes a previously stored key after the server definitively rejects it", async () => {
     window.localStorage.setItem(STORAGE_KEY, SAVED_KEY);
-    mocks.verify.mockRejectedValue(new ApiError(404, "not_found", "invalid"));
+    mocks.verify.mockRejectedValue(new ApiError(404, "invalid_publishable_key", "invalid"));
     page();
 
     expect(await screen.findByRole("alert")).toHaveTextContent(/Copy a full, active publishable key/);
     expect(window.localStorage.getItem(STORAGE_KEY)).toBeNull();
     expect(screen.queryByText(/data-key="pub_existing_key"/)).not.toBeInTheDocument();
+  });
+
+  it("retains a stored key when an older API does not have key verification", async () => {
+    window.localStorage.setItem(STORAGE_KEY, SAVED_KEY);
+    mocks.verify.mockRejectedValue(new ApiError(404, "error", "Not Found"));
+    page();
+    await act(async () => undefined);
+
+    expect(window.localStorage.getItem(STORAGE_KEY)).toBe(SAVED_KEY);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    enterKey("pub_new_key");
+    fireEvent.click(screen.getByRole("button", { name: "Redeploy" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Could not verify the key/);
+    expect(window.localStorage.getItem(STORAGE_KEY)).toBe(SAVED_KEY);
   });
 
   it("keeps the stored key on network failure or a late rejection for an older key", async () => {
@@ -118,7 +133,7 @@ describe("Embed deployment", () => {
     enterKey("pub_valid_key");
     fireEvent.click(screen.getByRole("button", { name: "Redeploy" }));
     await waitFor(() => expect(window.localStorage.getItem(STORAGE_KEY)).toBe("pub_valid_key"));
-    await act(async () => rejectVerification(new ApiError(404, "not_found", "invalid")));
+    await act(async () => rejectVerification(new ApiError(404, "invalid_publishable_key", "invalid")));
 
     expect(window.localStorage.getItem(STORAGE_KEY)).toBe("pub_valid_key");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();

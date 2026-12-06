@@ -278,6 +278,12 @@ function KeysPanel({
   );
 }
 
+function isInvalidPublishableKey(error: unknown): boolean {
+  return error instanceof ApiError
+    && error.status === 404
+    && error.code === "invalid_publishable_key";
+}
+
 function SnippetPanel({
   projectId,
   keys,
@@ -318,7 +324,7 @@ function SnippetPanel({
     void verifyPublishable(projectId, deployedKey).then(
       () => { if (active) verifiedKey.current = deployedKey; },
       (err: unknown) => {
-        if (active && err instanceof ApiError && err.status === 404 && clearKey(deployedKey)) {
+        if (active && isInvalidPublishableKey(err) && clearKey(deployedKey)) {
           setSavedKeyInvalid(true);
           refreshLaunchStatus(projectId);
         }
@@ -357,9 +363,7 @@ function SnippetPanel({
       setKey(value);
       refreshLaunchStatus(projectId);
     } catch (err) {
-      setError(t(err instanceof ApiError && err.status === 404
-        ? "embed.invalidPublishableKey"
-        : "embed.keyVerificationFailed"));
+      setError(t(isInvalidPublishableKey(err) ? "embed.invalidPublishableKey" : "embed.keyVerificationFailed"));
     } finally {
       setBusy(false);
     }

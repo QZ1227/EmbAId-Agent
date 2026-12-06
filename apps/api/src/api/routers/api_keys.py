@@ -18,6 +18,13 @@ router = APIRouter(prefix="/v1", tags=["api-keys"])
 KeyType = Literal["publishable", "secret", "sandbox"]
 
 
+class InvalidPublishableKey(NotFound):
+    code = "invalid_publishable_key"
+
+    def __init__(self) -> None:
+        super().__init__("active publishable key not found for this project")
+
+
 class ApiKeyCreate(BaseModel):
     type: KeyType
     name: str = Field(default="default", min_length=1, max_length=120)
@@ -136,7 +143,7 @@ async def verify_publishable_api_key(
     # Verify ownership first; the candidate key is never used as account authentication.
     project = await owned_project(session, user, project_id)
     if not raw_key or api_keys.key_type_of(raw_key) != "publishable":
-        raise NotFound("active publishable key not found for this project")
+        raise InvalidPublishableKey()
     key = await session.scalar(
         select(ApiKey).where(
             ApiKey.project_id == project.id,
@@ -146,7 +153,7 @@ async def verify_publishable_api_key(
         )
     )
     if key is None:
-        raise NotFound("active publishable key not found for this project")
+        raise InvalidPublishableKey()
     return _key_payload(key)
 
 

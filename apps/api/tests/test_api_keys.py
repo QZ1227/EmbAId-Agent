@@ -233,13 +233,16 @@ async def test_verify_widget_key_accepts_only_active_publishable_key_for_owned_p
     for raw in (valid["key"] + "wrong", other["key"], sandbox["key"], secret["key"]):
         response = await authed_client.post(path, headers={"X-API-Key": raw})
         assert response.status_code == 404
+        assert response.json()["detail"]["code"] == "invalid_publishable_key"
         assert raw not in response.text
 
     outsider = await _second_owner_headers(client)
     response = await client.post(path, headers={**outsider, **headers})
     assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "not_found"
 
     revoked = await authed_client.delete(f"/v1/projects/{project_id}/api-keys/{valid['id']}")
     assert revoked.status_code == 204
     response = await authed_client.post(path, headers=headers)
     assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "invalid_publishable_key"
