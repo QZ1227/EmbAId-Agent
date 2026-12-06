@@ -2,7 +2,6 @@
 
 import { useState } from "react";
 
-import { IconTrash } from "@/components/icons";
 import { PageHeader, RequireProject } from "@/components/page";
 import {
   Button,
@@ -10,21 +9,18 @@ import {
   CardBody,
   CardHeader,
   Field,
-  IconButton,
   InlineNotice,
   InlineSuccess,
   Input,
-  LoadingBlock,
   Select,
-  StateBlock,
   Tabs,
 } from "@/components/ui";
-import { useAuth } from "@/lib/auth/context";
 import type { ChatProvider, EmbeddingProvider, Project } from "@/lib/api/types";
 import { CHAT_PROVIDER_OPTIONS, EMBEDDING_PROVIDER_OPTIONS, useApiHealth } from "@/lib/providers";
-import { errorMessage, useAsyncData } from "@/lib/hooks";
+import { errorMessage } from "@/lib/hooks";
 import { useI18n, type TranslateFn } from "@/lib/i18n";
 import { useProjects } from "@/lib/project-context";
+import { Webhooks } from "./webhooks";
 
 type Tab = "general" | "webhooks";
 
@@ -230,96 +226,6 @@ function General({ project, t }: { project: Project; t: TranslateFn }) {
   );
 }
 
-function Webhooks({ projectId, t }: { projectId: string; t: TranslateFn }) {
-  const { api } = useAuth();
-  const { data, loading, error, reload } = useAsyncData(() => api.webhooks.list(projectId), [projectId]);
-  const [url, setUrl] = useState("");
-  const [secret, setSecret] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-
-  async function create() {
-    setNotice(null);
-    try {
-      const created = await api.webhooks.create(projectId, {
-        url,
-        subscribed_events: ["document.indexed", "knowledge_gap.created"],
-      });
-      setSecret(created.secret);
-      setUrl("");
-      reload();
-    } catch (err) {
-      setNotice(errorMessage(t, err));
-    }
-  }
-
-  return (
-    <div className="stack">
-      <Card>
-        <CardHeader title={t("settings.addWebhook")} />
-        <CardBody>
-          <Field label={t("settings.webhookUrl")}>
-            <Input
-              value={url}
-              placeholder={t("settings.webhookUrlPlaceholder")}
-              onChange={(e) => setUrl(e.target.value)}
-            />
-          </Field>
-          {notice && <InlineNotice>{notice}</InlineNotice>}
-          <Button variant="primary" disabled={!url.trim()} onClick={() => void create()}>
-            {t("settings.addWebhook")}
-          </Button>
-          {secret && (
-            <div className="key-reveal">
-              <strong>{t("settings.webhookSecretTitle")}</strong>
-              <InlineNotice>{t("settings.webhookSecretOnce")}</InlineNotice>
-              <pre className="code-block">{secret}</pre>
-            </div>
-          )}
-        </CardBody>
-      </Card>
-
-      <Card>
-        <CardHeader title={t("settings.webhooks")} />
-        <CardBody>
-          {loading ? (
-            <LoadingBlock label={t("common.loading")} />
-          ) : error ? (
-            <StateBlock title={t("common.loadFailed")} text={errorMessage(t, error)} />
-          ) : !data || data.length === 0 ? (
-            <StateBlock title={t("settings.noWebhooks")} />
-          ) : (
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>URL</th>
-                  <th>{t("settings.events")}</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                {data.map((hook) => (
-                  <tr key={hook.id}>
-                    <td>{hook.url}</td>
-                    <td>{hook.subscribed_events.join(", ")}</td>
-                    <td className="row-actions">
-                      <Button size="sm" onClick={() => void api.webhooks.test(hook.id)}>
-                        {t("settings.testWebhook")}
-                      </Button>
-                      <IconButton type="button" label={t("common.delete")} onClick={() => void api.webhooks.remove(hook.id).then(reload)}>
-                        <IconTrash size={17} aria-hidden="true" />
-                      </IconButton>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </CardBody>
-      </Card>
-    </div>
-  );
-}
-
 export default function SettingsPage() {
   const { t } = useI18n();
   const [tab, setTab] = useState<Tab>("general");
@@ -360,7 +266,7 @@ function ProjectSettings({
         ]}
       />
       {tab === "general" && current && <General key={current.id} project={current} t={t} />}
-      {tab === "webhooks" && <Webhooks projectId={projectId} t={t} />}
+      {tab === "webhooks" && <Webhooks key={projectId} projectId={projectId} />}
     </>
   );
 }

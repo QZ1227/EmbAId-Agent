@@ -158,7 +158,8 @@ export function createApi(client: ApiClient) {
       update: (id: string, body: WebhookUpdateBody) => client.patch<Webhook>(`/v1/webhooks/${id}`, body),
       remove: (id: string) => client.delete<void>(`/v1/webhooks/${id}`),
       test: (id: string) => client.post<WebhookDelivery>(`/v1/webhooks/${id}/test`),
-      deliveries: (id: string) => client.get<WebhookDelivery[]>(`/v1/webhooks/${id}/deliveries`),
+      deliveries: (id: string, signal?: AbortSignal) =>
+        client.get<WebhookDelivery[]>(`/v1/webhooks/${id}/deliveries`, undefined, signal),
       events: () => client.get<string[]>("/v1/webhook-events"),
     },
   };
