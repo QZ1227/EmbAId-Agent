@@ -34,6 +34,7 @@ import {
   Toggle,
 } from "@/components/ui";
 import { useAuth } from "@/lib/auth/context";
+import { ApiError } from "@/lib/api/errors";
 import type { DocumentSummary, Source, Tag } from "@/lib/api/types";
 import { formatDateTime, formatNumber } from "@/lib/format";
 import { errorMessage, useAsyncData, usePoll } from "@/lib/hooks";
@@ -42,8 +43,11 @@ import { LAUNCH_CHANGED_EVENT } from "@/lib/launch";
 import { CrawlProgress, DEFAULT_CRAWL_PAGES, MAX_CRAWL_PAGES, parseCrawlPageLimit } from "./crawl-progress";
 import { SourceStatus } from "./source-status";
 
-const UPLOAD_ACCEPT =
-  ".pdf,.md,.markdown,.txt,.html,.htm,application/pdf,text/markdown,text/plain,text/html";
+const UPLOAD_ACCEPT = [
+  ".pdf", ".docx", ".md", ".markdown", ".txt", ".text",
+  "application/pdf", "application/x-pdf", "text/markdown", "text/x-markdown", "text/plain",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+].join(",");
 
 const UPLOAD_TYPE = "upload";
 const TYPE_ORDER = [UPLOAD_TYPE, "url_crawl", "sitemap", "notion", "google_docs"];
@@ -505,10 +509,12 @@ function DropZone({
       for (const file of files) {
         await api.documents.upload(projectId, file);
       }
-      onChanged();
     } catch (err) {
-      setNotice(errorMessage(t, err) || t("knowledge.uploadFailed"));
+      setNotice(err instanceof ApiError && err.code === "unsupported_document_format"
+        ? t("knowledge.unsupportedUpload")
+        : errorMessage(t, err) || t("knowledge.uploadFailed"));
     } finally {
+      onChanged();
       setUploading(false);
     }
   }

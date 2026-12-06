@@ -8,6 +8,7 @@ from sqlalchemy import select, update
 from ...db.models import CrawlProgress, Document, IngestionSource
 from ...ingestion import crawl_progress, jobs
 from ...ingestion.crawl_errors import CrawlFailure
+from ...ingestion.loaders import UnsupportedFormatError, detect_format
 from ...ingestion.web import DEFAULT_MAX_PAGES, crawl_page_limit
 from ...security.outbound import UnsafeUrlError, check_url
 from ...storage import get_storage
@@ -20,6 +21,7 @@ router = APIRouter(prefix="/v1", tags=["ingestion"])
 SourceType = Literal["upload", "url_crawl", "sitemap", "notion", "google_docs"]
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 UPLOAD_CHUNK_BYTES = 1024 * 1024
+UPLOAD_EXTENSIONS = {"docx": ".docx", "markdown": ".md", "pdf": ".pdf", "text": ".txt"}
 
 
 class UploadTooLarge(ApiError):
@@ -27,6 +29,13 @@ class UploadTooLarge(ApiError):
 
     def __init__(self) -> None:
         super().__init__("uploaded file exceeds the size limit", 413)
+
+
+class UnsupportedUpload(ApiError):
+    code = "unsupported_document_format"
+
+    def __init__(self) -> None:
+        super().__init__("Upload a PDF, DOCX, Markdown or plain text file.", 415)
 
 
 class SourceCreate(BaseModel):
@@ -232,6 +241,17 @@ async def upload_document(
         raise ApiError("uploaded file is empty")
 
     filename = jobs.safe_filename(file.filename)
+    storage_filename = filename
+    try:
+        detect_format(filename)
+    except UnsupportedFormatError:
+        try:
+            mime_format = detect_format(content_type=file.content_type)
+        except UnsupportedFormatError as exc:
+            raise UnsupportedUpload() from exc
+        # The worker reads stored files by extension without access to the original MIME type.
+        storage_filename += UPLOAD_EXTENSIONS[mime_format]
+
     document = Document(
         project_id=project.id,
         title=(title or filename)[:500],
@@ -240,7 +260,7 @@ async def upload_document(
     session.add(document)
     await session.flush()
 
-    document.storage_key = jobs.storage_key_for(project.id, document.id, filename)
+    document.storage_key = jobs.storage_key_for(project.id, document.id, storage_filename)
     await get_storage().put(
         document.storage_key, data, file.content_type or "application/octet-stream"
     )

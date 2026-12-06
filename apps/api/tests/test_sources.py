@@ -1,4 +1,6 @@
 from collections.abc import Iterator
+from io import BytesIO
+from zipfile import ZipFile
 
 import pytest
 from httpx import AsyncClient
@@ -63,6 +65,56 @@ async def test_upload_rejects_empty_file(
     )
 
     assert response.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("filename", "content_type"), [("image.png", "image/png"), ("page.html", "text/html")]
+)
+async def test_upload_rejects_unsupported_format_without_creating_document(
+    authed_client: AsyncClient, ingestion_env: FakeSearchBackend, filename: str, content_type: str
+) -> None:
+    project_id = await _project(authed_client)
+    documents_url = f"/v1/projects/{project_id}/documents"
+    response = await authed_client.post(
+        f"{documents_url}/upload",
+        files={"file": (filename, b"content", content_type)},
+    )
+
+    assert response.status_code == 415
+    assert response.json()["detail"]["code"] == "unsupported_document_format"
+    assert (await authed_client.get(documents_url)).json() == []
+    assert not ingestion_env.chunks
+
+
+@pytest.mark.parametrize(
+    ("filename", "content_type"),
+    [
+        ("policy.docx", "application/octet-stream"),
+        ("policy", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ],
+)
+async def test_upload_indexes_docx_using_extension_or_mime_type(
+    authed_client: AsyncClient, ingestion_env: FakeSearchBackend, filename: str, content_type: str
+) -> None:
+    project_id = await _project(authed_client)
+    content = BytesIO()
+    with ZipFile(content, "w") as document:
+        document.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>Plain Docx policy text.</w:t></w:r></w:p></w:body>"
+            "</w:document>",
+        )
+    response = await authed_client.post(
+        f"/v1/projects/{project_id}/documents/upload",
+        files={"file": (filename, content.getvalue(), content_type)},
+    )
+
+    assert response.status_code == 201
+    detail = await authed_client.get(f"/v1/documents/{response.json()['document_id']}")
+    assert detail.json()["status"] == "ready"
+    assert detail.json()["title"] == filename
+    assert ingestion_env.chunks
 
 
 async def test_freshly_indexed_document_is_not_stale(
