@@ -27,7 +27,7 @@ export function useProjectKey(
 ): {
   key: string | null;
   setKey: (value: string) => void;
-  clearKey: () => void;
+  clearKey: (expected?: string) => boolean;
 } {
   const key = useSyncExternalStore(
     subscribe,
@@ -45,10 +45,13 @@ export function useProjectKey(
     [projectId, scope],
   );
 
-  const clearKey = useCallback(() => {
-    if (!projectId) return;
-    window.localStorage.removeItem(storageKey(projectId, scope));
+  const clearKey = useCallback((expected?: string) => {
+    if (!projectId) return false;
+    const storage = storageKey(projectId, scope);
+    if (expected !== undefined && window.localStorage.getItem(storage) !== expected) return false;
+    window.localStorage.removeItem(storage);
     window.dispatchEvent(new Event(KEY_CHANGE_EVENT));
+    return true;
   }, [projectId, scope]);
 
   return { key, setKey, clearKey };
