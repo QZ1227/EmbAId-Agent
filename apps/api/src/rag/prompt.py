@@ -23,8 +23,9 @@ DEFAULT_PERSONA = (
 )
 
 GROUNDING_RULES = f"""## Answering rules
-- Answer the latest question in {QUESTION_OPEN} ... {QUESTION_CLOSE}. Use previous
-  turns to resolve references in that question.
+- Answer only what the latest question in {QUESTION_OPEN} ... {QUESTION_CLOSE} asks.
+  Use previous turns to resolve references and understand follow-ups. Leave out details
+  from earlier answers unless the latest question asks for them.
 - Answer only using facts contained in {CONTEXT_OPEN} ... {CONTEXT_CLOSE}.
 - If the reference documents do not contain the answer, say so plainly and offer to hand
   the question to a human. Never guess and never fill gaps from general knowledge.
@@ -167,7 +168,8 @@ def build_messages(
     messages.append(
         HumanMessage(
             f"{CONTEXT_OPEN}\n{render_context(chunks)}\n{CONTEXT_CLOSE}\n\n"
-            f"{QUESTION_OPEN}\n{sanitize(question)}\n{QUESTION_CLOSE}"
+            f"{QUESTION_OPEN}\n{sanitize(question)}\n{QUESTION_CLOSE}\n\n"
+            "Answer only the latest question. Include only facts needed to answer it."
         )
     )
     return messages
