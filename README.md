@@ -946,6 +946,9 @@ or `--forwarded-allow-ips`), otherwise every visitor shares the proxy's address 
 
 ## Embedding the widget
 
+The [Chrome Page Chat prototype](apps/extension/README.md) lets readers ask about the page
+they have open using their own EmbAId instance. It can be loaded unpacked.
+
 The dashboard's **Embed** page generates this snippet for you:
 
 ```html
