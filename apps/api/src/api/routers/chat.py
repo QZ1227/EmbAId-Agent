@@ -16,7 +16,7 @@ from ...config import get_settings
 from ...db.models import Conversation, Message, Project
 from ...providers.registry import ProviderNotConfiguredError, build_chat_model, build_embeddings
 from ...rag import pipeline
-from ...rag.options import OptionsFilter
+from ...rag.options import OptionsFilter, clarification_text
 from ...rag.types import ChatTurn
 from ...search.factory import get_search_backend
 from ..deps import KeyDep, SessionDep
@@ -245,6 +245,11 @@ async def chat(
             yield _frame("token", {"text": tail})
 
         answer = "".join(collected).rstrip()
+        if not answer:
+            if not options:
+                raise RuntimeError("the assistant returned no visible reply")
+            answer = clarification_text(prepared.locale)
+            yield _frame("token", {"text": answer})
         if options:
             yield _frame("quick_replies", {"items": options})
         yield _frame(

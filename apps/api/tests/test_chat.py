@@ -633,3 +633,64 @@ async def test_rewrite_uses_history_only_for_followups() -> None:
 
     model.reply = "How do I start an exchange?"
     assert await rewrite_query(model, followup, history) == model.reply
+
+
+@pytest.mark.parametrize(
+    ("locale", "reply", "expected", "choices"),
+    [
+        (
+            "zh-TW",
+            "[[options: 一般會員 | 企業客戶]]",
+            "請問哪個選項符合你的情況？",
+            ["一般會員", "企業客戶"],
+        ),
+        (
+            "en",
+            "[[options: Member | Business]]",
+            "Which option applies to you?",
+            ["Member", "Business"],
+        ),
+        ("ja", "[[options: 個人 | 法人]]", "どの選択肢が当てはまりますか？", ["個人", "法人"]),
+        ("en", " \n ", None, []),
+    ],
+)
+async def test_options_only_replies_receive_visible_clarification(
+    authed_client: AsyncClient,
+    backend: FakeSearchBackend,
+    stub_providers: FakeChatModel,
+    locale: str,
+    reply: str,
+    expected: str | None,
+    choices: list[str],
+) -> None:
+    project_id, key = await _project_with_key(authed_client)
+    await _seed_chunk(backend, authed_client, project_id)
+    stub_providers.reply = reply
+    response = await authed_client.post(
+        "/v1/chat",
+        json={"message": "可以延長保固嗎？", "locale": locale},
+        headers={"X-API-Key": key, "Origin": "https://shop.example"},
+    )
+    events = parse_sse(response.text)
+    names = [name for name, _ in events]
+    shown = "".join(data["text"] for name, data in events if name == "token")
+    conversation_id = dict(events)["conversation"]["conversation_id"]
+
+    detail = await authed_client.get(f"/v1/conversations/{conversation_id}")
+    assistant = next(item for item in detail.json()["messages"] if item["role"] == "assistant")
+    completed = await authed_client.get(
+        "/v1/conversations",
+        params={"project_id": project_id, "channel": "widget", "completed_only": "true"},
+    )
+    assert completed.status_code == 200
+    if expected:
+        assert shown.strip() == assistant["content"] == expected
+        assert names.index("token") < names.index("quick_replies")
+        assert dict(events)["quick_replies"]["items"] == choices
+        assert names[-1] == "done"
+        assert completed.json()["total"] == 1
+    else:
+        assert not assistant["content"]
+        assert "done" not in names
+        assert names[-1] == "error"
+        assert completed.json()["total"] == 0
