@@ -13,7 +13,7 @@ const auth = vi.hoisted(() => ({
 
 vi.mock("@/lib/auth/context", () => ({ useAuth: () => auth }));
 vi.mock("@/lib/providers", async (importOriginal) => ({
-  ...await importOriginal<typeof import("@/lib/providers")>(),
+  ...await importOriginal<Record<string, unknown>>(),
   useApiHealth: () => null,
 }));
 

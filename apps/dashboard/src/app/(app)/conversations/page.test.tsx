@@ -90,7 +90,7 @@ describe("conversation operations", () => {
   it("downloads the authenticated API's CSV without changing its spreadsheet-safe cells", async () => {
     const csv = "content\n'=SUM(A1:A4)\n";
     mocks.exportCsv.mockResolvedValue(csv);
-    const makeUrl = vi.fn((_blob: Blob) => "blob:download");
+    const makeUrl = vi.fn<(blob: Blob) => string>(() => "blob:download");
     vi.stubGlobal("URL", Object.assign(class extends URL {}, {
       createObjectURL: makeUrl,
       revokeObjectURL: vi.fn(),
