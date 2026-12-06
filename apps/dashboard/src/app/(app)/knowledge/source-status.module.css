@@ -33,6 +33,19 @@
   overflow-wrap: anywhere;
 }
 
+@media (max-width: 860px) {
+  .status,
+  .progress,
+  .completion {
+    min-width: 0;
+  }
+
+  .progress > span,
+  .completion > span {
+    white-space: normal;
+  }
+}
+
 .activity {
   width: 11px;
   height: 11px;
