@@ -73,6 +73,11 @@ export function createApi(client: ApiClient) {
       list: (projectId: string) => client.get<ApiKey[]>(`/v1/projects/${projectId}/api-keys`),
       create: (projectId: string, body: ApiKeyCreateBody) =>
         client.post<ApiKeyCreated>(`/v1/projects/${projectId}/api-keys`, body),
+      verifyPublishable: (projectId: string, key: string) =>
+        client.request<ApiKey>(`/v1/projects/${projectId}/api-keys/verify-publishable`, {
+          method: "POST",
+          headers: { "X-API-Key": key },
+        }),
       update: (projectId: string, keyId: string, body: ApiKeyUpdateBody) =>
         client.patch<ApiKey>(`/v1/projects/${projectId}/api-keys/${keyId}`, body),
       revoke: (projectId: string, keyId: string) =>

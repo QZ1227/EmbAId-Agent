@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { InstallVerifier } from "@/components/install-verifier";
 import { PageHeader, RequireProject } from "@/components/page";
@@ -20,6 +20,7 @@ import {
   StateBlock,
 } from "@/components/ui";
 import { apiBaseUrl } from "@/lib/api/config";
+import { ApiError } from "@/lib/api/errors";
 import type { ApiKey, ApiKeyType } from "@/lib/api/types";
 import { useAuth } from "@/lib/auth/context";
 import { errorMessage, useAsyncData, useCopy } from "@/lib/hooks";
@@ -289,11 +290,14 @@ function SnippetPanel({
   t: TranslateFn;
 }) {
   const { api } = useAuth();
+  const { verifyPublishable } = api.apiKeys;
   // The deployed key doubles as the "is this project live?" flag that unlocks the
   // floating dashboard bot — see DashboardBot.
   const { key: deployedKey, setKey, clearKey } = useProjectKey(projectId, "embed");
   const [draft, setDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [savedKeyInvalid, setSavedKeyInvalid] = useState(false);
+  const verifiedKey = useRef<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, copy] = useCopy();
@@ -306,33 +310,22 @@ function SnippetPanel({
     }
   }, [candidateKey]);
 
-  /**
-   * The floating bot calls /v1/chat from the dashboard's own origin. If the key is
-   * scoped to specific origins, the dashboard must be one of them or the bot gets a
-   * 403.
-   *
-   * An empty list already allows every origin, so it is left untouched on purpose:
-   * appending here would turn "allow anywhere" into "allow only the dashboard" and
-   * lock out the customer's own site.
-   */
-  async function allowDashboardOrigin(fullKey: string) {
-    const match = keys.data?.find((k) => !k.revoked_at && fullKey.startsWith(k.key_prefix));
-    if (!match || match.allowed_origins.length === 0) return;
-
-    const origin = window.location.origin;
-    if (match.allowed_origins.includes(origin)) return;
-
-    try {
-      await api.apiKeys.update(projectId, match.id, {
-        allowed_origins: [...match.allowed_origins, origin],
-      });
-      setNotice(t("embed.originAdded", { origin }));
-      keys.reload();
-    } catch {
-      // Deploying still succeeds; the bot just may not reach the API from here.
-      setNotice(t("embed.originAddFailed", { origin }));
-    }
-  }
+  // Recheck keys already stored by an older visit. A transport error says nothing
+  // about the key, and an outdated response must never remove its replacement.
+  useEffect(() => {
+    if (!deployedKey || verifiedKey.current === deployedKey) return;
+    let active = true;
+    void verifyPublishable(projectId, deployedKey).then(
+      () => { if (active) verifiedKey.current = deployedKey; },
+      (err: unknown) => {
+        if (active && err instanceof ApiError && err.status === 404 && clearKey(deployedKey)) {
+          setSavedKeyInvalid(true);
+          refreshLaunchStatus(projectId);
+        }
+      },
+    );
+    return () => { active = false; };
+  }, [deployedKey, projectId, verifyPublishable, clearKey]);
 
   async function deploy() {
     const value = draft.trim();
@@ -342,11 +335,31 @@ function SnippetPanel({
     }
     setError(null);
     setNotice(null);
+    setSavedKeyInvalid(false);
     setBusy(true);
     try {
-      await allowDashboardOrigin(value);
+      const key = await verifyPublishable(projectId, value);
+      const origin = window.location.origin;
+      // An empty origin list already permits the dashboard. Preserve that policy.
+      if (key.allowed_origins.length > 0 && !key.allowed_origins.includes(origin)) {
+        try {
+          await api.apiKeys.update(projectId, key.id, {
+            allowed_origins: [...key.allowed_origins, origin],
+          });
+          setNotice(t("embed.originAdded", { origin }));
+          keys.reload();
+        } catch {
+          setError(t("embed.originAddFailed", { origin }));
+          return;
+        }
+      }
+      verifiedKey.current = value;
       setKey(value);
       refreshLaunchStatus(projectId);
+    } catch (err) {
+      setError(t(err instanceof ApiError && err.status === 404
+        ? "embed.invalidPublishableKey"
+        : "embed.keyVerificationFailed"));
     } finally {
       setBusy(false);
     }
@@ -362,14 +375,20 @@ function SnippetPanel({
           <Field label={t("embed.keyField")} hint={t("embed.keyFieldHint")}>
             <Input
               value={draft}
+              disabled={busy}
               placeholder={t("embed.keyPlaceholder")}
               onChange={(e) => {
                 setDraft(e.target.value);
+                setSavedKeyInvalid(false);
                 setError(null);
               }}
             />
           </Field>
-          {error && <InlineNotice>{error}</InlineNotice>}
+          {(error || savedKeyInvalid) && (
+            <div role="alert">
+              <InlineNotice>{error ?? t("embed.invalidPublishableKey")}</InlineNotice>
+            </div>
+          )}
 
           <div className="row-actions">
             <Button
@@ -382,8 +401,10 @@ function SnippetPanel({
             </Button>
             {deployedKey && (
               <Button
+                disabled={busy}
                 onClick={() => {
                   clearKey();
+                  verifiedKey.current = null;
                   setDraft("");
                   setNotice(null);
                 }}
@@ -422,8 +443,7 @@ function SnippetPanel({
 
 function EmbedSettings({ projectId, t }: { projectId: string; t: TranslateFn }) {
   const { api } = useAuth();
-  // Both panels work off one key list: the left one edits it, and the right one
-  // needs it to find the key being deployed so it can widen its allowed origins.
+  // Refresh the key list when either panel changes allowed origins.
   const keys = useAsyncData(() => api.apiKeys.list(projectId), [projectId]);
   // Full keys exist only at creation time, so hand the freshly minted one straight
   // to the snippet panel instead of asking the user to keep it somewhere.
@@ -447,7 +467,7 @@ export default function EmbedPage() {
   return (
     <>
       <PageHeader title={t("embed.title")} subtitle={t("embed.subtitle")} />
-      <RequireProject>{(projectId) => <EmbedSettings projectId={projectId} t={t} />}</RequireProject>
+      <RequireProject>{(projectId) => <EmbedSettings key={projectId} projectId={projectId} t={t} />}</RequireProject>
     </>
   );
 }
