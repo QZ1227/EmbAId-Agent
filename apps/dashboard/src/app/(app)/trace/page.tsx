@@ -4,9 +4,10 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Suspense } from "react";
 
-import { PageHeader } from "@/components/page";
+import { PageHeader, RequireProject } from "@/components/page";
 import { TraceViewer } from "@/components/trace-viewer";
 import { LoadingBlock, StateBlock } from "@/components/ui";
+import type { RetrievalTrace } from "@/lib/api/types";
 import { useAuth } from "@/lib/auth/context";
 import { conversationHref } from "@/lib/conversation-links";
 import { errorMessage, useAsyncData } from "@/lib/hooks";
@@ -28,24 +29,36 @@ function TraceHeader({ conversationId, query }: { conversationId: string | null;
   );
 }
 
-function TraceBody({
-  messageId,
-  conversationId,
-  query,
-}: {
+function hasRetrievalTrace(trace: RetrievalTrace | undefined): boolean {
+  return typeof trace?.original_query === "string"
+    && Array.isArray(trace.vector_hits)
+    && Array.isArray(trace.lexical_hits)
+    && Array.isArray(trace.fused_hits)
+    && Array.isArray(trace.reranked_hits)
+    && typeof trace.timings_ms === "object"
+    && trace.timings_ms !== null;
+}
+
+function TraceBody({ messageId, projectId, query }: {
   messageId: string;
-  conversationId: string | null;
+  projectId: string;
   query: string | null;
 }) {
   const { t } = useI18n();
   const { api } = useAuth();
   const { data, loading, error } = useAsyncData(
-    (signal) => api.messages.trace(messageId, signal), [messageId],
+    async (signal) => {
+      const result = await api.messages.trace(messageId, signal);
+      if (!hasRetrievalTrace(result.trace)) return null;
+      const conversation = await api.conversations.get(result.conversation_id, signal);
+      return conversation.project_id === projectId ? result : null;
+    },
+    [messageId, projectId],
   );
 
   return (
     <>
-      <TraceHeader conversationId={data?.conversation_id ?? conversationId} query={query} />
+      <TraceHeader conversationId={data?.conversation_id ?? null} query={query} />
       {loading ? <LoadingBlock label={t("common.loading")} /> :
         error || !data ? (
           <StateBlock title={t("trace.notAvailable")} text={error ? errorMessage(t, error) : undefined} />
@@ -62,7 +75,11 @@ function TraceContent() {
   const query = params.get("q");
 
   return messageId ? (
-    <TraceBody key={messageId} messageId={messageId} conversationId={conversationId} query={query} />
+    <RequireProject>
+      {(projectId) => (
+        <TraceBody key={projectId + "/" + messageId} messageId={messageId} projectId={projectId} query={query} />
+      )}
+    </RequireProject>
   ) : (
     <>
       <TraceHeader conversationId={conversationId} query={query} />

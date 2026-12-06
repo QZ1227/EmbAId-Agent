@@ -8,6 +8,7 @@ import { I18nProvider } from "@/lib/i18n";
 
 const mocks = vi.hoisted(() => ({
   params: new URLSearchParams(),
+  projectId: "project-1",
   list: vi.fn(),
   get: vi.fn(),
   exportCsv: vi.fn(),
@@ -16,7 +17,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("next/navigation", () => ({ useSearchParams: () => mocks.params }));
 vi.mock("@/lib/project-context", () => ({
-  useProjects: () => ({ current: { id: "project-1" }, loading: false }),
+  useProjects: () => ({ current: { id: mocks.projectId }, loading: false }),
 }));
 vi.mock("@/lib/auth/context", () => ({
   useAuth: () => ({
@@ -61,6 +62,7 @@ function renderPage(page: React.ReactNode) {
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.params = new URLSearchParams();
+  mocks.projectId = "project-1";
   mocks.list.mockResolvedValue({ items: [conversation], total: 1, limit: 50, offset: 0 });
   mocks.get.mockResolvedValue(conversation);
 });
@@ -139,20 +141,47 @@ describe("conversation operations", () => {
     expect(screen.queryByText("Delivery takes two days.")).not.toBeInTheDocument();
   });
 
+  const validTrace = {
+    conversation_id: "convo-1",
+    trace: {
+      original_query: "How long is delivery?", rewritten_query: null, cache_hit: false,
+      cache_similarity: null, vector_hits: [], lexical_hits: [], fused_hits: [], reranked_hits: [],
+      confidence_score: null, confidence_threshold: null, answered: true,
+      refusal_reason: null, timings_ms: {},
+    },
+  };
+
   it("uses the trace's source conversation for the return link", async () => {
     mocks.params = new URLSearchParams("message=assistant-1&conversation=wrong&q=delivery");
-    mocks.trace.mockResolvedValue({
-      conversation_id: "convo-1",
-      trace: {
-        original_query: "How long is delivery?", rewritten_query: null, cache_hit: false,
-        cache_similarity: null, vector_hits: [], lexical_hits: [], fused_hits: [], reranked_hits: [],
-        confidence_score: null, confidence_threshold: null, answered: true,
-        refusal_reason: null, timings_ms: {},
-      },
-    });
+    mocks.trace.mockResolvedValue(validTrace);
     renderPage(<TracePage />);
 
     await waitFor(() => expect(screen.getByRole("link", { name: "Back to conversation" }))
       .toHaveAttribute("href", "/conversations?id=convo-1&q=delivery"));
+    expect(mocks.get).toHaveBeenCalledWith("convo-1", expect.any(AbortSignal));
+  });
+
+  it("shows an unavailable state for a saved message without retrieval data", async () => {
+    mocks.params = new URLSearchParams("message=assistant-1&conversation=convo-1");
+    mocks.trace.mockResolvedValue({ ...validTrace, trace: {} });
+    renderPage(<TracePage />);
+
+    expect(await screen.findByText("No trace data found for this message.")).toBeVisible();
+  });
+
+  it("does not show the previous project's trace after switching projects", async () => {
+    mocks.params = new URLSearchParams("message=assistant-1&conversation=convo-1");
+    mocks.trace.mockResolvedValue(validTrace);
+    const { rerender } = renderPage(<TracePage />);
+    expect(await screen.findByText("How long is delivery?")).toBeVisible();
+
+    mocks.projectId = "project-2";
+    rerender(<I18nProvider><TracePage /></I18nProvider>);
+
+    expect(await screen.findByText("No trace data found for this message.")).toBeVisible();
+    expect(screen.queryByText("How long is delivery?")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Back to conversations" })).toHaveAttribute(
+      "href", "/conversations",
+    );
   });
 });
