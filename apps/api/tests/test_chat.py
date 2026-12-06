@@ -509,8 +509,12 @@ async def test_similar_followup_runs_retrieval_and_generation_again(
     assert trace["cache_hit"] is False
     lookup.assert_not_awaited()
     assert trace["rewritten_query"] == "How long do I have to exchange an item?"
-    history = stub_providers.prompts[-1][1:-1]
-    assert [turn.type for turn in history] == ["human", "ai"]
+    prompt = stub_providers.prompts[-1]
+    assert [turn.type for turn in prompt[1:-1]] == ["human", "ai"]
+    assert str(prompt[-1].content).endswith(
+        "</user_question>\n\n"
+        "Answer only the latest question. Include only facts needed to answer it."
+    )
     async with session_scope() as session:
         assert await session.scalar(select(func.count()).select_from(SemanticCacheEntry)) == 1
 
