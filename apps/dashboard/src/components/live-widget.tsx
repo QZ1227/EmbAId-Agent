@@ -7,12 +7,12 @@ import type { EmbedOptions, Transport, WidgetConfig as EmbedConfig } from "@emba
 import type { WidgetConfig } from "@/lib/api/types";
 import type { Locale } from "@/lib/i18n";
 
-export const DEFAULT_ACCENT = "#0033ff";
+import { DEFAULT_WIDGET_CONFIG } from "@/lib/widget-config";
 
 /** Map the dashboard's widget settings onto what the embeddable widget reads. */
 export function toEmbedConfig(config: WidgetConfig, locale: Locale): Partial<EmbedConfig> {
   return {
-    primaryColor: config.accent_color || DEFAULT_ACCENT,
+    primaryColor: config.accent_color || DEFAULT_WIDGET_CONFIG.accent_color,
     greeting: config.greeting,
     starterQuestions: config.suggested_questions.map((q) => q.trim()).filter(Boolean),
     botName: config.bot_name,
@@ -31,10 +31,13 @@ export function useChatWidget(
   options: EmbedOptions | null,
   target: () => HTMLElement | null,
   config?: Partial<EmbedConfig>,
-): void {
+  onMount?: (widget: ChatWidget) => void,
+) {
   const widget = useRef<ChatWidget | null>(null);
   const latest = useRef(config);
+  const mountCallback = useRef(onMount);
   latest.current = config;
+  mountCallback.current = onMount;
   const key = options ? `${options.apiUrl}|${options.apiKey}|${options.mode ?? "floating"}` : "";
 
   useEffect(() => {
@@ -45,7 +48,10 @@ export function useChatWidget(
     const instance = new ChatWidget({ ...options, config: { ...options.config, ...latest.current } });
     void instance.mount(host).then(() => {
       if (cancelled) instance.destroy();
-      else widget.current = instance;
+      else {
+        widget.current = instance;
+        mountCallback.current?.(instance);
+      }
     });
     return () => {
       cancelled = true;
@@ -61,6 +67,7 @@ export function useChatWidget(
     if (config) widget.current?.update(config);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [serialized]);
+  return widget;
 }
 
 /** A canned reply so the studio preview shows thinking, citations and confidence. */

@@ -968,6 +968,11 @@ The widget fetches appearance and starter questions from `GET /v1/widget-config`
 changes made in the dashboard take effect on reload without touching the host page. It renders
 entirely inside a Shadow DOM, so no host CSS leaks in and none of its styles leak out.
 
+**Publish the snippet.** Add it to the shared website template before `</body>`, or use the CMS's
+site-wide custom code settings. Publish the change as you normally would. Editing DevTools only
+changes your current browser page, and the widget disappears on reload. In **Embed**, use the
+dashboard test bot first. Then visit the published page and send a question to verify the install.
+
 **Before going live:**
 
 - Serve the API over **https**. A page on https cannot load a script or call an API on plain http.

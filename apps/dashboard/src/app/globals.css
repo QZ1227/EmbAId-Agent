@@ -2843,6 +2843,37 @@ button.kb-name__label:disabled {
   background: var(--accent);
 }
 
+.launch__meter span[data-recent] {
+  animation: launch-step-complete 0.65s ease-out;
+}
+
+.launch__announcement:not(:empty) {
+  padding: 0 20px 12px;
+  color: var(--success);
+  font-size: 13px;
+}
+
+.launch-target {
+  scroll-margin-block: 24px;
+}
+
+.launch-target:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+
+@keyframes launch-step-complete {
+  0%, 100% { transform: scaleY(1); }
+  40% { transform: scaleY(1.65); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .launch__meter span {
+    animation: none;
+    transition: none;
+  }
+}
+
 .launch__next {
   display: inline-flex;
   align-items: center;

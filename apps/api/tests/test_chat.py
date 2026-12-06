@@ -149,31 +149,51 @@ async def test_low_confidence_reports_abstain_stage(
     assert stages[-1]["confidence"] < stages[-1]["threshold"]
 
 
-async def test_dashboard_origin_is_kept_apart_from_website_traffic(
-    authed_client: AsyncClient, backend: FakeSearchBackend, stub_providers: FakeChatModel
+@pytest.mark.parametrize(
+    ("key_type", "origin", "expected"),
+    [
+        ("publishable", "dashboard", "dashboard"),
+        ("publishable", "https://shop.example.com", "widget"),
+        ("publishable", None, "api"),
+        ("publishable", "null", "api"),
+        ("publishable", "https://shop.example.com/path", "api"),
+        ("sandbox", "https://shop.example.com", "api"),
+        ("secret", "https://shop.example.com", "api"),
+    ],
+)
+async def test_chat_classifies_dashboard_website_and_api_traffic(
+    authed_client: AsyncClient,
+    backend: FakeSearchBackend,
+    stub_providers: FakeChatModel,
+    key_type: str,
+    origin: str | None,
+    expected: str,
 ) -> None:
     from src.config import get_settings
     from src.db.models import Conversation
     from src.db.session import session_scope
 
     project_id, raw_key = await _project_with_key(authed_client)
+    if key_type != "publishable":
+        key = await authed_client.post(
+            f"/v1/projects/{project_id}/api-keys", json={"type": key_type, "name": "test"}
+        )
+        assert key.status_code == 201
+        raw_key = key.json()["key"]
     await _seed_chunk(backend, authed_client, project_id)
 
-    channels = {}
-    for origin in (get_settings().dashboard_url, "https://shop.example.com"):
-        response = await authed_client.post(
-            "/v1/chat",
-            json={"message": "退貨要幾天？"},
-            headers={"X-API-Key": raw_key, "Origin": origin},
-        )
-        conversation_id = dict(parse_sse(response.text))["conversation"]["conversation_id"]
-        async with session_scope() as session:
-            stored = await session.get(Conversation, conversation_id)
-            assert stored is not None
-            channels[origin] = stored.channel
-
-    assert channels[get_settings().dashboard_url] == "dashboard"
-    assert channels["https://shop.example.com"] == "widget"
+    headers = {"X-API-Key": raw_key}
+    if origin is not None:
+        headers["Origin"] = get_settings().dashboard_url if origin == "dashboard" else origin
+    response = await authed_client.post(
+        "/v1/chat", json={"message": "退貨要幾天？"}, headers=headers
+    )
+    conversation_id = dict(parse_sse(response.text))["conversation"]["conversation_id"]
+    async with session_scope() as session:
+        stored = await session.get(Conversation, conversation_id)
+        assert stored is not None
+        assert stored.channel == expected
+        assert stored.is_sandbox == (key_type == "sandbox")
 
 
 async def test_chat_persists_messages_and_trace(
@@ -379,6 +399,48 @@ async def test_chat_reports_pipeline_failure_as_error_event(
     error = events[-1][1]
     assert error["code"] == "stream_failed"
     assert "secret detail" not in error["message"]
+
+
+@pytest.mark.parametrize("channel", ["dashboard", "widget"])
+async def test_completed_only_ignores_failed_chat_streams(
+    authed_client: AsyncClient,
+    backend: FakeSearchBackend,
+    stub_providers: FakeChatModel,
+    monkeypatch: pytest.MonkeyPatch,
+    channel: str,
+) -> None:
+    from src.config import get_settings
+
+    project_id, key = await _project_with_key(authed_client)
+    await _seed_chunk(backend, authed_client, project_id)
+    origin = get_settings().dashboard_url if channel == "dashboard" else "https://shop.example.com"
+    headers = {"X-API-Key": key, "Origin": origin}
+
+    complete = await authed_client.post(
+        "/v1/chat", json={"message": "可以退貨嗎？"}, headers=headers
+    )
+    complete_events = dict(parse_sse(complete.text))
+    assert "done" in complete_events
+
+    async def explode(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("provider interrupted")
+
+    monkeypatch.setattr(pipeline, "prepare", explode)
+    failed = await authed_client.post("/v1/chat", json={"message": "要怎麼退貨？"}, headers=headers)
+    assert "error" in dict(parse_sse(failed.text))
+
+    params = {"project_id": project_id, "channel": channel}
+    unfiltered = await authed_client.get("/v1/conversations", params=params)
+    assert unfiltered.json()["total"] == 2
+
+    filtered = await authed_client.get(
+        "/v1/conversations", params={**params, "completed_only": "true", "limit": 1}
+    )
+    assert filtered.status_code == 200
+    assert filtered.json()["total"] == 1
+    assert [item["id"] for item in filtered.json()["items"]] == [
+        complete_events["conversation"]["conversation_id"]
+    ]
 
 
 async def test_widget_theme_and_position_round_trip(authed_client: AsyncClient) -> None:

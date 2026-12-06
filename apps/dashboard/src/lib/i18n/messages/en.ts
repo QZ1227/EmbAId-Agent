@@ -2,6 +2,7 @@ import type { LocaleMessages } from "./schema";
 
 const en: LocaleMessages = {
   onboarding: {
+    completedStep: "Completed: {step}",
     title: "Setup progress",
     done: "Done",
     collapse: "Collapse progress",
@@ -12,7 +13,7 @@ const en: LocaleMessages = {
     stepIndexed: "Confirm indexing",
     stepTest: "Test answers",
     stepCustomize: "Persona & look",
-    stepEmbed: "Key & allowed sites",
+    stepEmbed: "Prepare a publishable key",
     stepLive: "Confirm it is live",
     ctaKnowledge: "Go to knowledge base",
     ctaIndexed: "Check indexing",
@@ -593,7 +594,7 @@ const en: LocaleMessages = {
     deploy: "Deploy",
     redeploy: "Redeploy",
     deployed: "Deployed. The test bot in the bottom-right corner is now live.",
-    deployHint: "Paste this snippet just before </body> on your site.",
+    deployHint: "Add this snippet before </body> in your site template or global custom-code settings, then publish the site. For a public site, use a reachable HTTPS API and add the site's origin to this key.",
     notDeployed: "Not deployed yet. Enter a publishable key and press Deploy.",
     copySnippet: "Copy snippet",
     clearDeploy: "Undeploy",

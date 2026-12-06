@@ -47,9 +47,9 @@ export const NEW_PROJECT_EVENT = "embaid:new-project";
 const FIRST_RUN_STEPS = [
   "onboarding.stepKnowledge",
   "onboarding.stepIndexed",
-  "onboarding.stepTest",
   "onboarding.stepCustomize",
   "onboarding.stepEmbed",
+  "onboarding.stepTest",
   "onboarding.stepLive",
 ];
 
