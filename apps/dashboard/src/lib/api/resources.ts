@@ -119,14 +119,19 @@ export function createApi(client: ApiClient) {
     },
 
     conversations: {
-      list: (query: ConversationQuery) => client.get<ConversationPage>("/v1/conversations", { ...query }),
-      get: (id: string) => client.get<ConversationDetail>(`/v1/conversations/${id}`),
+      list: (query: ConversationQuery, signal?: AbortSignal) =>
+        client.get<ConversationPage>("/v1/conversations", { ...query }, signal),
+      get: (id: string, signal?: AbortSignal) =>
+        client.get<ConversationDetail>(`/v1/conversations/${encodeURIComponent(id)}`, undefined, signal),
+      exportCsv: (query: Omit<ConversationQuery, "limit" | "offset" | "completed_only">) =>
+        client.get<string>("/v1/conversations/export", { ...query }),
       remove: (id: string) => client.delete<void>(`/v1/conversations/${id}`),
       exportUrl: (query: ConversationQuery) => query,
     },
 
     messages: {
-      trace: (messageId: string) => client.get<TracePayload>(`/v1/messages/${messageId}/trace`),
+      trace: (messageId: string, signal?: AbortSignal) =>
+        client.get<TracePayload>(`/v1/messages/${encodeURIComponent(messageId)}/trace`, undefined, signal),
     },
 
     knowledgeGaps: {

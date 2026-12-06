@@ -408,6 +408,12 @@ const zhTW = {
   conversations: {
     title: "對話紀錄",
     subtitle: "搜尋、檢視並匯出使用者與 Agent 的對話。",
+    searchLabel: "搜尋對話",
+    messageCountHeader: "訊息數",
+    backToList: "返回對話列表",
+    notAvailable: "目前專案無法查看這筆對話。",
+    noMessages: "這筆對話沒有訊息。",
+    emptyMessage: "沒有訊息內容",
     searchPlaceholder: "搜尋標題或訊息內容…",
     channel: "來源管道",
     channelAll: "所有管道",

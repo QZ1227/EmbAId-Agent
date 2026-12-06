@@ -411,6 +411,12 @@ const en: LocaleMessages = {
   conversations: {
     title: "Conversations",
     subtitle: "Search, review and export conversations between users and the assistant.",
+    searchLabel: "Search conversations",
+    messageCountHeader: "Messages",
+    backToList: "Back to conversations",
+    notAvailable: "This conversation is unavailable in the selected project.",
+    noMessages: "This conversation has no messages.",
+    emptyMessage: "No message content",
     searchPlaceholder: "Search titles or message content…",
     channel: "Channel",
     channelAll: "All channels",
