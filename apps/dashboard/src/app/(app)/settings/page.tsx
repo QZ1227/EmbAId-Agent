@@ -63,6 +63,15 @@ function General({ project, t }: { project: Project; t: TranslateFn }) {
   const [busy, setBusy] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
+  const draftMatchesProject = name === project.name
+    && chatProvider === project.chat_provider
+    && chatModel === project.chat_model
+    && embeddingProvider === project.embedding_provider
+    && embeddingModel === project.embedding_model
+    && threshold === project.confidence_threshold
+    && staleness === project.staleness_days
+    && systemPrompt === (project.system_prompt ?? "");
+
   async function save() {
     setBusy(true);
     setSaved(false);
@@ -200,7 +209,7 @@ function General({ project, t }: { project: Project; t: TranslateFn }) {
           />
         </Field>
         <div role="status">
-          {saved && <InlineSuccess>{t("settings.generalSaved")}</InlineSuccess>}
+          {saved && draftMatchesProject && <InlineSuccess>{t("settings.generalSaved")}</InlineSuccess>}
         </div>
         {saveError && <div role="alert"><InlineNotice>{saveError}</InlineNotice></div>}
         <Button variant="primary" loading={busy} onClick={() => void save()}>
