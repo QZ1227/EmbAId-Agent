@@ -669,7 +669,7 @@ function DocRow({
 }) {
   return (
     <tr className={doc.enabled ? "kb-row" : "kb-row is-off"}>
-      <td>
+      <th scope="row" className="kb-identity">
         <div className={child ? "kb-name is-child" : "kb-name"}>
           <span className="kb-name__icon">
             <IconDocument size={16} />
@@ -687,14 +687,14 @@ function DocRow({
             </span>
           )}
         </div>
+      </th>
+      <td className="kb-status-cell">
+        <DocStatus doc={doc} t={t} />
       </td>
-      <td>{doc.source_id ? "—" : t("knowledge.sourceTypeUpload")}</td>
+      <td className="kb-type-cell">{doc.source_id ? "—" : t("knowledge.sourceTypeUpload")}</td>
       <td className="kb-time">{formatDateTime(doc.created_at, locale)}</td>
       <td className="kb-num">{formatNumber(doc.chunk_count, locale)}</td>
       <td className="kb-num">{formatNumber(doc.token_count, locale)}</td>
-      <td>
-        <DocStatus doc={doc} t={t} />
-      </td>
       <td className="kb-actions-cell">
         <div className="kb-actions">
           <Toggle
@@ -747,6 +747,19 @@ function DocRow({
   );
 }
 
+function sourceAddress(source: Source): { host: string; path: string } | undefined {
+  const url = source.config.url;
+  if (typeof url !== "string") return undefined;
+  try {
+    const { protocol, host, pathname } = new URL(url);
+    if (protocol === "https:" || protocol === "http:") {
+      return { host, path: pathname === "/" ? "" : pathname };
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 function SourceRow({
   source,
   childDocs,
@@ -770,10 +783,12 @@ function SourceRow({
 }) {
   const chunkTotal = childDocs.reduce((sum, d) => sum + d.chunk_count, 0);
   const tokenTotal = childDocs.reduce((sum, d) => sum + d.token_count, 0);
+  const address = sourceAddress(source);
+  const typeLabel = sourceTypeLabel(source.type, t);
 
   return (
     <tr className="kb-folder-row">
-      <td>
+      <th scope="row" className="kb-identity">
         <div className="kb-name">
           <button
             type="button"
@@ -787,15 +802,20 @@ function SourceRow({
           <span className="kb-name__icon">
             <IconFolder size={16} />
           </span>
-          <span className="kb-name__label">{sourceTypeLabel(source.type, t)}</span>
-          <span className="kb-tag">{t("knowledge.subpageCount", { count: childDocs.length })}</span>
+          <div className="kb-source-title">
+            <div className="kb-source-title__summary">
+              <span className="kb-name__label">{typeLabel}</span>
+              <span className="kb-tag">{t("knowledge.subpageCount", { count: childDocs.length })}</span>
+            </div>
+            {address && (
+              <span className="kb-source-address" title={`${address.host}${address.path}`}>
+                {address.host}<wbr />{address.path}
+              </span>
+            )}
+          </div>
         </div>
-      </td>
-      <td>{sourceTypeLabel(source.type, t)}</td>
-      <td className="kb-time">{formatDateTime(source.created_at, locale)}</td>
-      <td className="kb-num">{formatNumber(chunkTotal, locale)}</td>
-      <td className="kb-num">{formatNumber(tokenTotal, locale)}</td>
-      <td>
+      </th>
+      <td className="kb-status-cell">
         <SourceStatus status={source.status} lastError={source.last_error} locale={locale}>
           {source.progress ? (
             <>
@@ -810,6 +830,10 @@ function SourceRow({
           ) : <IngestStatus status={source.status} t={t} />}
         </SourceStatus>
       </td>
+      <td className="kb-type-cell">{typeLabel}</td>
+      <td className="kb-time">{formatDateTime(source.created_at, locale)}</td>
+      <td className="kb-num">{formatNumber(chunkTotal, locale)}</td>
+      <td className="kb-num">{formatNumber(tokenTotal, locale)}</td>
       <td className="kb-actions-cell">
         <div className="kb-actions">
           <button
@@ -1062,17 +1086,26 @@ function KnowledgeBase({
                   <StateBlock title={t("knowledge.empty")} text={t("knowledge.emptyHint")} />
                 )
               ) : (
-                <div className="kb-table-wrap">
+                <div
+                  className="kb-table-wrap"
+                  role="region"
+                  aria-labelledby="knowledge-documents"
+                  aria-describedby="knowledge-table-scroll-hint"
+                  tabIndex={0}
+                >
+                  <p className="kb-table-scroll-hint" id="knowledge-table-scroll-hint">
+                    {t("knowledge.tableScrollHint")}
+                  </p>
                   <table className="kb-table">
                     <thead>
                       <tr>
-                        <th>{t("knowledge.colName")}</th>
-                        <th>{t("common.type")}</th>
-                        <th>{t("common.createdAt")}</th>
-                        <th className="kb-num">{t("knowledge.chunkCount")}</th>
-                        <th className="kb-num">{t("knowledge.tokenCount")}</th>
-                        <th>{t("common.status")}</th>
-                        <th />
+                        <th className="kb-identity" scope="col">{t("knowledge.colName")}</th>
+                        <th className="kb-status-cell" scope="col">{t("common.status")}</th>
+                        <th className="kb-type-cell" scope="col">{t("common.type")}</th>
+                        <th scope="col">{t("common.createdAt")}</th>
+                        <th className="kb-num" scope="col">{t("knowledge.chunkCount")}</th>
+                        <th className="kb-num" scope="col">{t("knowledge.tokenCount")}</th>
+                        <th scope="col"><span className="sr-only">{t("common.actions")}</span></th>
                       </tr>
                     </thead>
                     <tbody>

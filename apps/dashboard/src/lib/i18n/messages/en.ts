@@ -285,6 +285,7 @@ const en: LocaleMessages = {
     lastRun: "Last run",
     neverRun: "Never run",
     documentList: "Documents",
+    tableScrollHint: "Scroll sideways for document details and actions.",
     noDocuments: "This project has no documents yet.",
     documentTitle: "Title",
     chunkCount: "Chunks",

@@ -1176,6 +1176,18 @@ select {
   overflow-x: auto;
 }
 
+.kb-table-wrap:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.kb-table-scroll-hint {
+  display: none;
+  margin: 0 0 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
 .kb-table {
   width: 100%;
   min-width: 720px;
@@ -1183,7 +1195,7 @@ select {
   font-size: 14px;
 }
 
-.kb-table th {
+.kb-table thead th {
   text-align: left;
   font-weight: 600;
   color: var(--text-muted);
@@ -1200,21 +1212,30 @@ select {
   text-align: right;
 }
 
-.kb-table td {
+.kb-table td,
+.kb-table tbody th.kb-identity {
   padding: 9px 12px;
   border-bottom: 1px solid var(--border);
   vertical-align: middle;
 }
 
-.kb-table tr:last-child td {
+.kb-table tr:last-child td,
+.kb-table tbody tr:last-child th.kb-identity {
   border-bottom: none;
 }
 
-.kb-folder-row>td {
+.kb-table tbody th.kb-identity {
+  text-align: start;
+  font-weight: inherit;
+}
+
+.kb-folder-row>td,
+.kb-folder-row>.kb-identity {
   background: var(--surface-2);
 }
 
-.kb-row.is-off>td:not(.kb-actions-cell) {
+.kb-row.is-off>td:not(.kb-actions-cell),
+.kb-row.is-off>.kb-identity .kb-name {
   opacity: 0.45;
 }
 
@@ -1272,6 +1293,27 @@ select {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.kb-source-title {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.kb-source-title__summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+
+.kb-source-address {
+  max-width: 20rem;
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 button.kb-name__label {
@@ -3106,6 +3148,75 @@ body {
 .data-table td:first-child {
   white-space: normal;
   min-width: 160px;
+}
+
+@media (max-width: 860px) {
+  .kb-table-scroll-hint {
+    display: block;
+    position: sticky;
+    inset-inline-start: 0;
+  }
+
+  .kb-table {
+    min-width: 620px;
+    border-collapse: separate;
+    border-spacing: 0;
+  }
+
+  .kb-table .kb-identity {
+    position: sticky;
+    inset-inline-start: 0;
+    z-index: 1;
+    width: 8.75rem;
+    min-width: 8.75rem;
+    max-width: 8.75rem;
+    background: var(--surface);
+    border-inline-end: 1px solid var(--border);
+  }
+
+  .kb-table .kb-folder-row > .kb-identity {
+    background: var(--surface-2);
+  }
+
+  .kb-table .kb-name {
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .kb-table .kb-name.is-child {
+    padding-inline-start: 8px;
+  }
+
+  .kb-table .kb-folder-row .kb-name {
+    flex-wrap: nowrap;
+    align-items: flex-start;
+  }
+
+  .kb-table .kb-folder-row .kb-name__icon {
+    display: none;
+  }
+
+  .kb-table .kb-status-cell {
+    min-width: 9.5rem;
+    max-width: 10rem;
+    white-space: normal;
+  }
+
+  .kb-table .kb-type-cell {
+    display: none;
+  }
+
+  .kb-table .kb-actions-cell {
+    padding-inline: 6px;
+  }
+
+  .kb-table .kb-actions {
+    gap: 2px;
+  }
+
+  .kb-table .kb-icon-btn {
+    width: 28px;
+  }
 }
 
 /* Numbers and labels use the UI face. Monospace stays for code only: its zero carries a
