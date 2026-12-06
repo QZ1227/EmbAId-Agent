@@ -49,7 +49,6 @@ function TraceBody({ messageId, projectId, query }: {
   const { data, loading, error } = useAsyncData(
     async (signal) => {
       const result = await api.messages.trace(messageId, signal);
-      if (!hasRetrievalTrace(result.trace)) return null;
       const conversation = await api.conversations.get(result.conversation_id, signal);
       return conversation.project_id === projectId ? result : null;
     },
@@ -60,7 +59,7 @@ function TraceBody({ messageId, projectId, query }: {
     <>
       <TraceHeader conversationId={data?.conversation_id ?? null} query={query} />
       {loading ? <LoadingBlock label={t("common.loading")} /> :
-        error || !data ? (
+        error || !data || !hasRetrievalTrace(data.trace) ? (
           <StateBlock title={t("trace.notAvailable")} text={error ? errorMessage(t, error) : undefined} />
         ) : <TraceViewer trace={data.trace} />}
     </>

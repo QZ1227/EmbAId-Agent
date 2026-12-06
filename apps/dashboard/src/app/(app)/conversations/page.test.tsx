@@ -161,12 +161,15 @@ describe("conversation operations", () => {
     expect(mocks.get).toHaveBeenCalledWith("convo-1", expect.any(AbortSignal));
   });
 
-  it("shows an unavailable state for a saved message without retrieval data", async () => {
-    mocks.params = new URLSearchParams("message=assistant-1&conversation=convo-1");
+  it("shows an unavailable state and preserves the return link when the trace is empty", async () => {
+    mocks.params = new URLSearchParams("message=assistant-1&conversation=wrong&q=delivery");
     mocks.trace.mockResolvedValue({ ...validTrace, trace: {} });
     renderPage(<TracePage />);
 
     expect(await screen.findByText("No trace data found for this message.")).toBeVisible();
+    expect(screen.getByRole("link", { name: "Back to conversation" })).toHaveAttribute(
+      "href", "/conversations?id=convo-1&q=delivery",
+    );
   });
 
   it("does not show the previous project's trace after switching projects", async () => {
