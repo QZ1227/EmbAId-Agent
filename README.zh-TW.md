@@ -806,6 +806,9 @@ LANDING_DASHBOARD_URL=https://app.example.com node apps/landing/build.mjs
 
 ## 嵌入 Agent
 
+[Chrome 網頁問答原型](apps/extension/README.md)可在 Chrome 載入未封裝的擴充功能，
+讓讀者透過自己的 EmbAId 服務，針對目前開啟的網頁提問。
+
 儀表板的「嵌入設定」頁會幫你產生這段程式碼：
 
 ```html
