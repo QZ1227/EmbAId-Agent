@@ -29,8 +29,7 @@ import { useProjects } from "@/lib/project-context";
 type Tab = "general" | "webhooks";
 
 function General({ project, t }: { project: Project; t: TranslateFn }) {
-  const { api } = useAuth();
-  const { reload, remove } = useProjects();
+  const { update, remove } = useProjects();
   const [name, setName] = useState(project.name);
   const [chatProvider, setChatProvider] = useState<ChatProvider>(project.chat_provider);
   const [embeddingProvider, setEmbeddingProvider] = useState<EmbeddingProvider>(
@@ -60,13 +59,16 @@ function General({ project, t }: { project: Project; t: TranslateFn }) {
   const [staleness, setStaleness] = useState(project.staleness_days);
   const [systemPrompt, setSystemPrompt] = useState(project.system_prompt ?? "");
   const [saved, setSaved] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
   async function save() {
     setBusy(true);
+    setSaved(false);
+    setSaveError(null);
     try {
-      await api.projects.update(project.id, {
+      const updated = await update(project.id, {
         name: name.trim() || project.name,
         chat_provider: chatProvider,
         chat_model: chatModel.trim() || project.chat_model,
@@ -76,8 +78,12 @@ function General({ project, t }: { project: Project; t: TranslateFn }) {
         staleness_days: staleness,
         system_prompt: systemPrompt || null,
       });
+      setName((current) => current === name ? updated.name : current);
+      setChatModel((current) => current === chatModel ? updated.chat_model : current);
+      setEmbeddingModel((current) => current === embeddingModel ? updated.embedding_model : current);
       setSaved(true);
-      await reload();
+    } catch (err) {
+      setSaveError(errorMessage(t, err));
     } finally {
       setBusy(false);
     }
@@ -193,7 +199,10 @@ function General({ project, t }: { project: Project; t: TranslateFn }) {
             onChange={(e) => setSystemPrompt(e.target.value)}
           />
         </Field>
-        {saved && <InlineSuccess>{t("settings.generalSaved")}</InlineSuccess>}
+        <div role="status">
+          {saved && <InlineSuccess>{t("settings.generalSaved")}</InlineSuccess>}
+        </div>
+        {saveError && <div role="alert"><InlineNotice>{saveError}</InlineNotice></div>}
         <Button variant="primary" loading={busy} onClick={() => void save()}>
           {t("common.save")}
         </Button>
@@ -341,7 +350,7 @@ function ProjectSettings({
           { value: "webhooks", label: t("settings.tabWebhooks") },
         ]}
       />
-      {tab === "general" && current && <General project={current} t={t} />}
+      {tab === "general" && current && <General key={current.id} project={current} t={t} />}
       {tab === "webhooks" && <Webhooks projectId={projectId} t={t} />}
     </>
   );
