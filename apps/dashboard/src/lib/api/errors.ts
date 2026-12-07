@@ -18,7 +18,10 @@ export class NetworkError extends Error {
 }
 
 interface ErrorEnvelope {
-  detail?: { code?: string; message?: string } | { msg?: string }[] | string;
+  detail?:
+    | { code?: string; message?: string }
+    | string
+    | Array<{ msg?: string }>;
 }
 
 export function parseError(status: number, body: unknown): ApiError {
@@ -34,7 +37,14 @@ export function parseError(status: number, body: unknown): ApiError {
     }
     if (typeof detail === "string") {
       return new ApiError(status, "error", detail);
+    } else if (detail && typeof detail === "object") {
+      return new ApiError(
+        status,
+        detail.code ?? "error",
+        detail.message ?? "request failed",
+      );
     }
   }
+
   return new ApiError(status, "error", `request failed with status ${status}`);
 }

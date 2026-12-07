@@ -10,6 +10,17 @@ from .prompt import OPTIONS_CLOSE, OPTIONS_OPEN
 MAX_OPTIONS = 4
 MAX_OPTION_CHARS = 40
 
+CLARIFICATION_TEXT = {
+    "zh": "請問哪個選項符合你的情況？",
+    "en": "Which option applies to you?",
+    "ja": "どの選択肢が当てはまりますか？",
+}
+
+
+def clarification_text(locale: str) -> str:
+    language = locale.split("-")[0].lower()
+    return CLARIFICATION_TEXT.get(language, CLARIFICATION_TEXT["en"])
+
 
 class OptionsFilter:
     def __init__(self) -> None:

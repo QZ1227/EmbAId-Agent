@@ -3,7 +3,8 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
-import { DEFAULT_ACCENT, previewTransport, toEmbedConfig, useChatWidget } from "@/components/live-widget";
+import { IconTrash } from "@/components/icons";
+import { previewTransport, toEmbedConfig, useChatWidget } from "@/components/live-widget";
 import { PageHeader, RequireProject } from "@/components/page";
 import {
   Button,
@@ -12,6 +13,7 @@ import {
   CardHeader,
   Dialog,
   Field,
+  IconButton,
   InlineSuccess,
   Input,
   LoadingBlock,
@@ -22,18 +24,9 @@ import {
 import { useAuth } from "@/lib/auth/context";
 import type { ProjectTemplate, WidgetConfig } from "@/lib/api/types";
 import { errorMessage, useAsyncData } from "@/lib/hooks";
+import { refreshLaunchStatus } from "@/lib/launch";
+import { DEFAULT_WIDGET_CONFIG } from "@/lib/widget-config";
 import { useI18n, type Locale, type TranslateFn } from "@/lib/i18n";
-
-const DEFAULT_CONFIG: WidgetConfig = {
-  greeting: "",
-  suggested_questions: [],
-  bot_name: "",
-  bot_avatar_url: null,
-  persona: "",
-  accent_color: DEFAULT_ACCENT,
-  theme: "auto",
-  position: "bottom-right",
-};
 
 function Studio({ projectId, t, locale }: { projectId: string; t: TranslateFn; locale: Locale }) {
   const { api } = useAuth();
@@ -42,7 +35,7 @@ function Studio({ projectId, t, locale }: { projectId: string; t: TranslateFn; l
     () => api.projects.getWidgetConfig(projectId),
     [projectId],
   );
-  const [config, setConfig] = useState<WidgetConfig>(DEFAULT_CONFIG);
+  const [config, setConfig] = useState<WidgetConfig>(DEFAULT_WIDGET_CONFIG);
   const [templates, setTemplates] = useState<ProjectTemplate[]>([]);
   const [templateKey, setTemplateKey] = useState("");
   // Template picked from the selector, held until the overwrite dialog is confirmed.
@@ -53,7 +46,7 @@ function Studio({ projectId, t, locale }: { projectId: string; t: TranslateFn; l
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (data) setConfig({ ...DEFAULT_CONFIG, ...data });
+    if (data) setConfig({ ...DEFAULT_WIDGET_CONFIG, ...data });
   }, [data]);
 
   useEffect(() => {
@@ -142,6 +135,7 @@ function Studio({ projectId, t, locale }: { projectId: string; t: TranslateFn; l
         setAppliedSystemPrompt(null);
       }
       setSaved(true);
+      refreshLaunchStatus(projectId);
     } finally {
       setBusy(false);
     }
@@ -152,7 +146,7 @@ function Studio({ projectId, t, locale }: { projectId: string; t: TranslateFn; l
       <Card>
         <CardHeader title={t("widget.appearance")} />
         <CardBody>
-          <Field label={t("project.template")} hint={t("widget.templateHint")}>
+          <Field label={t("project.template")} info={t("widget.templateHint")}>
             <Select value={templateKey} onChange={(e) => onTemplatePick(e.target.value)}>
               <option value="">{t("project.noTemplate")}</option>
               {templates.map((tpl) => (
@@ -191,7 +185,7 @@ function Studio({ projectId, t, locale }: { projectId: string; t: TranslateFn; l
               <input
                 type="color"
                 className="color-field__swatch"
-                value={/^#[0-9a-f]{6}$/i.test(config.accent_color) ? config.accent_color : DEFAULT_ACCENT}
+                value={/^#[0-9a-f]{6}$/i.test(config.accent_color) ? config.accent_color : DEFAULT_WIDGET_CONFIG.accent_color}
                 onChange={(e) => set("accent_color", e.target.value)}
                 aria-label={t("widget.accentColor")}
               />
@@ -199,6 +193,7 @@ function Studio({ projectId, t, locale }: { projectId: string; t: TranslateFn; l
                 value={config.accent_color}
                 maxLength={7}
                 spellCheck={false}
+                aria-label={t("widget.accentColorHex")}
                 onChange={(e) => set("accent_color", e.target.value.trim())}
               />
             </div>
@@ -238,6 +233,7 @@ function Studio({ projectId, t, locale }: { projectId: string; t: TranslateFn; l
                   <Input
                     value={q}
                     placeholder={t("widget.questionPlaceholder")}
+                    aria-label={t("widget.suggestedQuestionLabel", { index: i + 1 })}
                     onChange={(e) =>
                       set(
                         "suggested_questions",
@@ -245,8 +241,9 @@ function Studio({ projectId, t, locale }: { projectId: string; t: TranslateFn; l
                       )
                     }
                   />
-                  <Button
-                    size="sm"
+                  <IconButton
+                    type="button"
+                    label={`${t("common.remove")} · ${t("widget.suggestedQuestions")} ${i + 1}`}
                     onClick={() =>
                       set(
                         "suggested_questions",
@@ -254,8 +251,8 @@ function Studio({ projectId, t, locale }: { projectId: string; t: TranslateFn; l
                       )
                     }
                   >
-                    {t("common.remove")}
-                  </Button>
+                    <IconTrash size={17} aria-hidden="true" />
+                  </IconButton>
                 </div>
               ))}
               {config.suggested_questions.length < 6 && (
@@ -314,7 +311,9 @@ export default function WidgetPage() {
   return (
     <>
       <PageHeader title={t("widget.title")} subtitle={t("widget.subtitle")} />
-      <RequireProject>{(projectId) => <Studio projectId={projectId} t={t} locale={locale} />}</RequireProject>
+      <div id="widget-studio" tabIndex={-1} className="launch-target">
+        <RequireProject>{(projectId) => <Studio projectId={projectId} t={t} locale={locale} />}</RequireProject>
+      </div>
     </>
   );
 }

@@ -115,6 +115,33 @@ class IngestionSource(Base):
     created_at: Mapped[datetime] = _now_column()
 
 
+class CrawlProgress(Base):
+    __tablename__ = "crawl_progress"
+
+    source_id: Mapped[str] = mapped_column(
+        ForeignKey("ingestion_sources.id", ondelete="CASCADE"), primary_key=True
+    )
+    run_id: Mapped[str] = mapped_column(String(36), unique=True)
+    phase: Mapped[str] = mapped_column(String(16), default="crawling")
+    pages_fetched: Mapped[int] = mapped_column(Integer, default=0)
+    pages_failed: Mapped[int] = mapped_column(Integer, default=0)
+    page_error: Mapped[str | None] = mapped_column(Text, default=None)
+    documents_total: Mapped[int] = mapped_column(Integer, default=0)
+    documents_indexed: Mapped[int] = mapped_column(Integer, default=0)
+    documents_failed: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class CrawlIndexJob(Base):
+    __tablename__ = "crawl_index_jobs"
+
+    source_id: Mapped[str] = mapped_column(
+        ForeignKey("ingestion_sources.id", ondelete="CASCADE"), index=True
+    )
+    run_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    document_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    completed: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
 class Document(Base):
     __tablename__ = "documents"
 
@@ -237,6 +264,8 @@ class FlaggedQuestion(Base):
 
 
 class SemanticCacheEntry(Base):
+    """Legacy records retained for upgrades and project deletion."""
+
     __tablename__ = "semantic_cache"
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True, default=ids.cache_entry_id)

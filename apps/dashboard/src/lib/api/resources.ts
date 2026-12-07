@@ -73,6 +73,11 @@ export function createApi(client: ApiClient) {
       list: (projectId: string) => client.get<ApiKey[]>(`/v1/projects/${projectId}/api-keys`),
       create: (projectId: string, body: ApiKeyCreateBody) =>
         client.post<ApiKeyCreated>(`/v1/projects/${projectId}/api-keys`, body),
+      verifyPublishable: (projectId: string, key: string) =>
+        client.request<ApiKey>(`/v1/projects/${projectId}/api-keys/verify-publishable`, {
+          method: "POST",
+          headers: { "X-API-Key": key },
+        }),
       update: (projectId: string, keyId: string, body: ApiKeyUpdateBody) =>
         client.patch<ApiKey>(`/v1/projects/${projectId}/api-keys/${keyId}`, body),
       revoke: (projectId: string, keyId: string) =>
@@ -119,14 +124,19 @@ export function createApi(client: ApiClient) {
     },
 
     conversations: {
-      list: (query: ConversationQuery) => client.get<ConversationPage>("/v1/conversations", { ...query }),
-      get: (id: string) => client.get<ConversationDetail>(`/v1/conversations/${id}`),
+      list: (query: ConversationQuery, signal?: AbortSignal) =>
+        client.get<ConversationPage>("/v1/conversations", { ...query }, signal),
+      get: (id: string, signal?: AbortSignal) =>
+        client.get<ConversationDetail>(`/v1/conversations/${encodeURIComponent(id)}`, undefined, signal),
+      exportCsv: (query: Omit<ConversationQuery, "limit" | "offset" | "completed_only">) =>
+        client.get<string>("/v1/conversations/export", { ...query }),
       remove: (id: string) => client.delete<void>(`/v1/conversations/${id}`),
       exportUrl: (query: ConversationQuery) => query,
     },
 
     messages: {
-      trace: (messageId: string) => client.get<TracePayload>(`/v1/messages/${messageId}/trace`),
+      trace: (messageId: string, signal?: AbortSignal) =>
+        client.get<TracePayload>(`/v1/messages/${encodeURIComponent(messageId)}/trace`, undefined, signal),
     },
 
     knowledgeGaps: {
@@ -153,7 +163,8 @@ export function createApi(client: ApiClient) {
       update: (id: string, body: WebhookUpdateBody) => client.patch<Webhook>(`/v1/webhooks/${id}`, body),
       remove: (id: string) => client.delete<void>(`/v1/webhooks/${id}`),
       test: (id: string) => client.post<WebhookDelivery>(`/v1/webhooks/${id}/test`),
-      deliveries: (id: string) => client.get<WebhookDelivery[]>(`/v1/webhooks/${id}/deliveries`),
+      deliveries: (id: string, signal?: AbortSignal) =>
+        client.get<WebhookDelivery[]>(`/v1/webhooks/${id}/deliveries`, undefined, signal),
       events: () => client.get<string[]>("/v1/webhook-events"),
     },
   };

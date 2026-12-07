@@ -14,6 +14,8 @@ const ZH_TW_EXACT_MESSAGES: Record<string, string> = {
   "The website could not be fetched. Check the URL and try again.":
     "無法擷取該網站內容，請確認網址後再試。",
   "Ingestion failed due to an internal error.": "處理來源時發生內部錯誤。",
+  "The crawl found no readable pages.": "找不到含可讀內容的頁面。",
+  "The crawl stopped before it could finish.": "爬取在完成前停止，請重試。",
 };
 
 const SERVER_ERROR_PATTERN = /^The website returned a server error \(HTTP (\d{3})\)\.$/;

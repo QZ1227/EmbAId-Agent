@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   IconChevronDown,
@@ -34,14 +34,20 @@ import {
   Toggle,
 } from "@/components/ui";
 import { useAuth } from "@/lib/auth/context";
+import { ApiError } from "@/lib/api/errors";
 import type { DocumentSummary, Source, Tag } from "@/lib/api/types";
 import { formatDateTime, formatNumber } from "@/lib/format";
 import { errorMessage, useAsyncData, usePoll } from "@/lib/hooks";
 import { useI18n, type Locale, type TranslateFn } from "@/lib/i18n";
+import { LAUNCH_CHANGED_EVENT } from "@/lib/launch";
+import { CrawlProgress, DEFAULT_CRAWL_PAGES, MAX_CRAWL_PAGES, parseCrawlPageLimit } from "./crawl-progress";
 import { SourceStatus } from "./source-status";
 
-const UPLOAD_ACCEPT =
-  ".pdf,.md,.markdown,.txt,.html,.htm,application/pdf,text/markdown,text/plain,text/html";
+const UPLOAD_ACCEPT = [
+  ".pdf", ".docx", ".md", ".markdown", ".txt", ".text",
+  "application/pdf", "application/x-pdf", "text/markdown", "text/x-markdown", "text/plain",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+].join(",");
 
 const UPLOAD_TYPE = "upload";
 const TYPE_ORDER = [UPLOAD_TYPE, "url_crawl", "sitemap", "notion", "google_docs"];
@@ -490,7 +496,8 @@ function DropZone({
   const [dragover, setDragover] = useState(false);
   const [showWeb, setShowWeb] = useState(false);
   const [url, setUrl] = useState("");
-  const [maxPages, setMaxPages] = useState(25);
+  const [maxPages, setMaxPages] = useState(String(DEFAULT_CRAWL_PAGES));
+  const [maxPagesError, setMaxPagesError] = useState(false);
   const [crawling, setCrawling] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -502,22 +509,30 @@ function DropZone({
       for (const file of files) {
         await api.documents.upload(projectId, file);
       }
-      onChanged();
     } catch (err) {
-      setNotice(errorMessage(t, err) || t("knowledge.uploadFailed"));
+      setNotice(err instanceof ApiError && err.code === "unsupported_document_format"
+        ? t("knowledge.unsupportedUpload")
+        : errorMessage(t, err) || t("knowledge.uploadFailed"));
     } finally {
+      onChanged();
       setUploading(false);
     }
   }
 
   async function startCrawl() {
     if (!url.trim()) return;
+    const limit = parseCrawlPageLimit(maxPages);
+    if (limit === null) {
+      setMaxPagesError(true);
+      return;
+    }
+    setMaxPagesError(false);
     setCrawling(true);
     setNotice(null);
     try {
       await api.sources.create(projectId, {
         type: "url_crawl",
-        config: { url: url.trim(), max_pages: maxPages },
+        config: { url: url.trim(), max_pages: limit },
       });
       setUrl("");
       setShowWeb(false);
@@ -532,6 +547,8 @@ function DropZone({
 
   return (
     <div
+      id="knowledge-import"
+      tabIndex={-1}
       className={dragover ? "kb-dropzone is-dragover" : "kb-dropzone"}
       onDragOver={(e) => {
         e.preventDefault();
@@ -592,13 +609,27 @@ function DropZone({
             <Field label={t("knowledge.crawlUrl")}>
               <Input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://" />
             </Field>
-            <Field label={t("knowledge.maxPages")}>
+            <Field
+              label={t("knowledge.maxPages")}
+              htmlFor="crawl-max-pages"
+              hint={<span id="crawl-max-pages-hint">{t("knowledge.maxPagesHint", {
+                defaultCount: DEFAULT_CRAWL_PAGES, max: MAX_CRAWL_PAGES,
+              })}</span>}
+              error={maxPagesError && <span id="crawl-max-pages-error" role="alert">
+                {t("knowledge.maxPagesInvalid", { max: MAX_CRAWL_PAGES })}
+              </span>}
+            >
               <Input
-                type="number"
-                min="1"
-                max="500"
+                id="crawl-max-pages"
+                inputMode="numeric"
+                placeholder={String(DEFAULT_CRAWL_PAGES)}
                 value={maxPages}
-                onChange={(e) => setMaxPages(Math.max(1, Number(e.target.value) || 1))}
+                aria-invalid={maxPagesError}
+                aria-describedby={maxPagesError ? "crawl-max-pages-error" : "crawl-max-pages-hint"}
+                onChange={(e) => {
+                  setMaxPages(e.target.value);
+                  setMaxPagesError(false);
+                }}
               />
             </Field>
           </div>
@@ -638,7 +669,7 @@ function DocRow({
 }) {
   return (
     <tr className={doc.enabled ? "kb-row" : "kb-row is-off"}>
-      <td>
+      <th scope="row" className="kb-identity">
         <div className={child ? "kb-name is-child" : "kb-name"}>
           <span className="kb-name__icon">
             <IconDocument size={16} />
@@ -656,14 +687,14 @@ function DocRow({
             </span>
           )}
         </div>
+      </th>
+      <td className="kb-status-cell">
+        <DocStatus doc={doc} t={t} />
       </td>
-      <td>{doc.source_id ? "—" : t("knowledge.sourceTypeUpload")}</td>
+      <td className="kb-type-cell">{doc.source_id ? "—" : t("knowledge.sourceTypeUpload")}</td>
       <td className="kb-time">{formatDateTime(doc.created_at, locale)}</td>
       <td className="kb-num">{formatNumber(doc.chunk_count, locale)}</td>
       <td className="kb-num">{formatNumber(doc.token_count, locale)}</td>
-      <td>
-        <DocStatus doc={doc} t={t} />
-      </td>
       <td className="kb-actions-cell">
         <div className="kb-actions">
           <Toggle
@@ -716,6 +747,19 @@ function DocRow({
   );
 }
 
+function sourceAddress(source: Source): { host: string; path: string } | undefined {
+  const url = source.config.url;
+  if (typeof url !== "string") return undefined;
+  try {
+    const { protocol, host, pathname } = new URL(url);
+    if (protocol === "https:" || protocol === "http:") {
+      return { host, path: pathname === "/" ? "" : pathname };
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 function SourceRow({
   source,
   childDocs,
@@ -739,10 +783,12 @@ function SourceRow({
 }) {
   const chunkTotal = childDocs.reduce((sum, d) => sum + d.chunk_count, 0);
   const tokenTotal = childDocs.reduce((sum, d) => sum + d.token_count, 0);
+  const address = sourceAddress(source);
+  const typeLabel = sourceTypeLabel(source.type, t);
 
   return (
     <tr className="kb-folder-row">
-      <td>
+      <th scope="row" className="kb-identity">
         <div className="kb-name">
           <button
             type="button"
@@ -756,19 +802,38 @@ function SourceRow({
           <span className="kb-name__icon">
             <IconFolder size={16} />
           </span>
-          <span className="kb-name__label">{sourceTypeLabel(source.type, t)}</span>
-          <span className="kb-tag">{t("knowledge.subpageCount", { count: childDocs.length })}</span>
+          <div className="kb-source-title">
+            <div className="kb-source-title__summary">
+              <span className="kb-name__label">{typeLabel}</span>
+              <span className="kb-tag">{t("knowledge.subpageCount", { count: childDocs.length })}</span>
+            </div>
+            {address && (
+              <span className="kb-source-address" title={`${address.host}${address.path}`}>
+                {address.host}<wbr />{address.path}
+              </span>
+            )}
+          </div>
         </div>
+      </th>
+      <td className="kb-status-cell">
+        <SourceStatus status={source.status} lastError={source.last_error} locale={locale}>
+          {source.progress ? (
+            <>
+              {source.status === "failed" && <IngestStatus status={source.status} t={t} />}
+              <CrawlProgress
+                progress={source.progress}
+                sourceReady={source.status === "ready"}
+                locale={locale}
+                t={t}
+              />
+            </>
+          ) : <IngestStatus status={source.status} t={t} />}
+        </SourceStatus>
       </td>
-      <td>{sourceTypeLabel(source.type, t)}</td>
+      <td className="kb-type-cell">{typeLabel}</td>
       <td className="kb-time">{formatDateTime(source.created_at, locale)}</td>
       <td className="kb-num">{formatNumber(chunkTotal, locale)}</td>
       <td className="kb-num">{formatNumber(tokenTotal, locale)}</td>
-      <td>
-        <SourceStatus status={source.status} lastError={source.last_error} locale={locale}>
-          <IngestStatus status={source.status} t={t} />
-        </SourceStatus>
-      </td>
       <td className="kb-actions-cell">
         <div className="kb-actions">
           <button
@@ -776,7 +841,7 @@ function SourceRow({
             className="kb-icon-btn"
             title={t("knowledge.reindex")}
             aria-label={t("knowledge.reindex")}
-            disabled={busy}
+            disabled={busy || (source.type === "url_crawl" && isPending(source.status))}
             onClick={onReindex}
           >
             <IconRefresh size={16} />
@@ -824,7 +889,7 @@ function KnowledgeBase({
   const pending =
     Boolean(sourcesQ.data?.some((s) => isPending(s.status))) ||
     Boolean(docsQ.data?.some((d) => isPending(d.status)));
-  usePoll(pending, reload);
+  usePoll(pending, reload, 1500);
 
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState<Set<string>>(new Set());
@@ -839,6 +904,11 @@ function KnowledgeBase({
   const sources = useMemo(() => sourcesQ.data ?? [], [sourcesQ.data]);
   const documents = useMemo(() => docsQ.data ?? [], [docsQ.data]);
   const tags = useMemo(() => tagsQ.data ?? [], [tagsQ.data]);
+  const hasKnowledge = documents.length > 0;
+  const hasIndexedKnowledge = documents.some((doc) => doc.status === "ready");
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent(LAUNCH_CHANGED_EVENT, { detail: { projectId } }));
+  }, [projectId, hasKnowledge, hasIndexedKnowledge]);
 
   const sourceTypeById = useMemo(() => {
     const map = new Map<string, string>();
@@ -959,7 +1029,7 @@ function KnowledgeBase({
 
       <Card>
         <CardHeader
-          title={t("knowledge.documentList")}
+          title={<span id="knowledge-documents" tabIndex={-1}>{t("knowledge.documentList")}</span>}
           action={
             <div className="kb-toolbar">
               {typeOptions.length > 0 && (
@@ -1016,17 +1086,26 @@ function KnowledgeBase({
                   <StateBlock title={t("knowledge.empty")} text={t("knowledge.emptyHint")} />
                 )
               ) : (
-                <div className="kb-table-wrap">
+                <div
+                  className="kb-table-wrap"
+                  role="region"
+                  aria-labelledby="knowledge-documents"
+                  aria-describedby="knowledge-table-scroll-hint"
+                  tabIndex={0}
+                >
+                  <p className="kb-table-scroll-hint" id="knowledge-table-scroll-hint">
+                    {t("knowledge.tableScrollHint")}
+                  </p>
                   <table className="kb-table">
                     <thead>
                       <tr>
-                        <th>{t("knowledge.colName")}</th>
-                        <th>{t("common.type")}</th>
-                        <th>{t("common.createdAt")}</th>
-                        <th className="kb-num">{t("knowledge.chunkCount")}</th>
-                        <th className="kb-num">{t("knowledge.tokenCount")}</th>
-                        <th>{t("common.status")}</th>
-                        <th />
+                        <th className="kb-identity" scope="col">{t("knowledge.colName")}</th>
+                        <th className="kb-status-cell" scope="col">{t("common.status")}</th>
+                        <th className="kb-type-cell" scope="col">{t("common.type")}</th>
+                        <th scope="col">{t("common.createdAt")}</th>
+                        <th className="kb-num" scope="col">{t("knowledge.chunkCount")}</th>
+                        <th className="kb-num" scope="col">{t("knowledge.tokenCount")}</th>
+                        <th scope="col"><span className="sr-only">{t("common.actions")}</span></th>
                       </tr>
                     </thead>
                     <tbody>

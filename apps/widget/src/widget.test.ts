@@ -1,0 +1,223 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { EmbedOptions, StreamHandlers, Transport } from "./types";
+import { ChatWidget } from "./widget";
+
+const done = { answered: true, confidence: null, flagged: false };
+const starters = ["Who wrote this?", "How do I get started?", "Where is the SDK?"];
+const widgets: ChatWidget[] = [];
+
+beforeEach(() => {
+  const attachShadow = Element.prototype.attachShadow;
+  vi.spyOn(Element.prototype, "attachShadow").mockImplementation(function (
+    this: Element,
+    options: ShadowRootInit,
+  ) {
+    return attachShadow.call(this, { ...options, mode: "open" });
+  });
+  vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+    matches: true,
+    media: query,
+    onchange: null,
+    addListener: () => undefined,
+    removeListener: () => undefined,
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    dispatchEvent: () => false,
+  }));
+  sessionStorage.clear();
+});
+
+afterEach(() => {
+  for (const widget of widgets.splice(0)) widget.destroy();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+async function mount(transport?: Transport, overrides: Partial<EmbedOptions> = {}) {
+  const widget = new ChatWidget({
+    apiKey: "pub_test",
+    projectId: "test-project",
+    apiUrl: "https://example.test",
+    fetchConfig: false,
+    mode: "inline",
+    config: { starterQuestions: starters, locale: "en" },
+    ...(transport ? { transport } : {}),
+    ...overrides,
+  });
+  widgets.push(widget);
+  await widget.mount(document.body);
+  const root = widget.element.shadowRoot!;
+  return { widget, root };
+}
+
+function suggestions(root: ShadowRoot): string[] {
+  return Array.from(root.querySelectorAll(".starter"), (button) => button.textContent ?? "");
+}
+
+function click(root: ShadowRoot, selector: string, text?: string) {
+  const button = Array.from(root.querySelectorAll<HTMLButtonElement>(selector))
+    .find((element) => text === undefined || element.textContent === text);
+  expect(button, `missing button ${text ?? selector}`).toBeDefined();
+  button!.click();
+}
+
+describe("conversation starter questions", () => {
+  it("keeps unused starters after each suggested question and hides them after a successful typed question", async () => {
+    const transport = vi.fn<Transport>(async (text, _id, handlers) => {
+      handlers.onToken?.(`Reply to: ${text}`);
+      handlers.onDone?.(done);
+    });
+    const { widget, root } = await mount(transport);
+
+    expect(suggestions(root)).toEqual(starters);
+    click(root, ".starter", starters[0]);
+    expect(suggestions(root)).toEqual(starters.slice(1));
+    click(root, ".starter", starters[1]);
+    expect(suggestions(root)).toEqual(starters.slice(2));
+
+    await widget.ask("My own question");
+    expect(suggestions(root)).toEqual([]);
+    expect(transport.mock.calls.map(([text]) => text)).toEqual([
+      starters[0], starters[1], "My own question",
+    ]);
+    widget.reset();
+    expect(suggestions(root)).toEqual(starters);
+  });
+
+  it("keeps model clarification choices separate from the remaining starters", async () => {
+    const { root } = await mount(async (text, _id, handlers) => {
+      handlers.onToken?.("Reply");
+      if (text === starters[0]) handlers.onQuickReplies?.(["Personal", "Business"]);
+      handlers.onDone?.(done);
+    });
+
+    click(root, ".starter", starters[0]);
+    expect(suggestions(root)).toEqual([...starters.slice(1), "Personal", "Business"]);
+    click(root, ".starter", "Personal");
+    expect(suggestions(root)).toEqual(starters.slice(1));
+  });
+
+  it("preserves suggestions on failure and consumes a retried starter only on success", async () => {
+    let fail = true;
+    const { root } = await mount(async (_text, _id, handlers) => {
+      if (fail) {
+        handlers.onError?.(new Error("network"));
+        return;
+      }
+      handlers.onToken?.("Reply");
+      handlers.onDone?.(done);
+    });
+
+    click(root, ".starter", starters[0]);
+    expect(suggestions(root)).toEqual(starters);
+    fail = false;
+    click(root, ".retry");
+    expect(suggestions(root)).toEqual(starters.slice(1));
+  });
+
+  it("uses the same composing footer in floating and inline layouts", async () => {
+    for (const mode of ["floating", "inline"] as const) {
+      const { root } = await mount(async () => undefined, { mode });
+      const tray = root.querySelector(".suggestions");
+      expect(tray?.nextElementSibling).toBe(root.querySelector(".composer"));
+      expect(tray?.parentElement).toBe(root.querySelector(".composer-footer"));
+    }
+  });
+
+  it("retains starters if the transport completes without a visible reply", async () => {
+    const { root } = await mount(async (_text, _id, handlers) => {
+      handlers.onDone?.(done);
+    });
+
+    click(root, ".starter", starters[0]);
+    expect(suggestions(root)).toEqual(starters);
+  });
+
+  it("opens the floating panel for a host action", async () => {
+    const { widget, root } = await mount(async () => undefined, { mode: "floating" });
+    expect(root.querySelector(".panel")?.getAttribute("data-open")).toBe("false");
+    widget.openPanel();
+    expect(root.querySelector(".panel")?.getAttribute("data-open")).toBe("true");
+    expect(root.querySelector(".launcher")?.getAttribute("aria-expanded")).toBe("true");
+  });
+});
+
+describe("turn isolation", () => {
+  it("leaves no stale typing or reply in a reset conversation", async () => {
+    vi.useFakeTimers();
+    const callbacks: StreamHandlers[] = [];
+    const completions: (() => void)[] = [];
+    const { widget, root } = await mount((_text, _id, handlers) => {
+      callbacks.push(handlers);
+      return new Promise<void>((resolve) => completions.push(resolve));
+    });
+
+    const old = widget.ask("Old question");
+    widget.reset();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(root.querySelector(".typing")).toBeNull();
+    const current = widget.ask("Current question");
+    callbacks[0]!.onConversation?.("old-conversation", "old-message");
+    callbacks[0]!.onToken?.("Old answer");
+    callbacks[0]!.onDone?.(done);
+    completions[0]!();
+    await old;
+    expect(widget.isBusy).toBe(true);
+    expect(root.querySelector(".log")?.textContent).not.toContain("Old answer");
+
+    callbacks[1]!.onToken?.("Current answer");
+    callbacks[1]!.onDone?.(done);
+    completions[1]!();
+    await current;
+    expect(root.querySelector(".log")?.textContent).toContain("Current answer");
+  });
+
+  it("keeps stored conversations scoped to the API and project", async () => {
+    const first = await mount(async (_text, _id, handlers) => {
+      handlers.onConversation?.("first-conversation", "message");
+      handlers.onToken?.("Reply");
+      handlers.onDone?.(done);
+    }, { persist: true, projectId: "first" });
+    await first.widget.ask("First");
+
+    const transport = vi.fn<Transport>(async (_text, _id, handlers) => {
+      handlers.onToken?.("Reply");
+      handlers.onDone?.(done);
+    });
+    const second = await mount(transport, { persist: true, projectId: "second" });
+    await second.widget.ask("Second");
+    const firstAgain = await mount(transport, { persist: true, projectId: "first" });
+    await firstAgain.widget.ask("Follow-up");
+    const otherApi = await mount(transport, { persist: true, projectId: "first", apiUrl: "https://other.test" });
+    await otherApi.widget.ask("Other API");
+
+    expect(transport.mock.calls.map(([, id]) => id)).toEqual([null, "first-conversation", null]);
+  });
+});
+
+describe("completed network replies", () => {
+  it("reports completed answers to the host and lets visitors retry an interrupted response", async () => {
+    const fetch = vi.fn()
+      .mockImplementationOnce(async () => new Response('event: token\ndata: {"text":"Partial"}\n\n'))
+      .mockImplementationOnce(async () => new Response(
+        'event: token\ndata: {"text":"Full reply"}\n\nevent: done\ndata: {"answered":true}\n\n',
+      ));
+    vi.stubGlobal("fetch", fetch);
+    const { root, widget } = await mount();
+    const onAnswer = vi.fn();
+    widget.element.addEventListener("embaid:answer-completed", onAnswer);
+
+    await widget.ask("My question");
+    expect(root.querySelector(".retry")).not.toBeNull();
+    expect(suggestions(root)).toEqual(starters);
+    expect(onAnswer).not.toHaveBeenCalled();
+
+    click(root, ".retry");
+    await vi.waitFor(() => expect(onAnswer).toHaveBeenCalledOnce());
+    expect(onAnswer.mock.calls[0]![0].detail).toEqual({ projectId: "test-project" });
+    expect(root.querySelector(".log")?.textContent).toContain("Full reply");
+    expect(suggestions(root)).toEqual([]);
+  });
+});

@@ -1,0 +1,31 @@
+.tableScroll {
+  overflow-x: auto;
+}
+
+.endpoint {
+  overflow-wrap: anywhere;
+  max-width: 25rem;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.feedback:not(:empty) {
+  margin-top: 0.5rem;
+}
+
+.history {
+  background: var(--surface-2);
+}
+
+.historyHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}

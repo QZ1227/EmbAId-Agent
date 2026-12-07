@@ -248,11 +248,22 @@ async def list_conversations(
     start: Annotated[date | None, Query()] = None,
     end: Annotated[date | None, Query()] = None,
     search: Annotated[str | None, Query(alias="q")] = None,
+    completed_only: Annotated[bool, Query(description="Require a saved assistant reply")] = False,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> ConversationPage:
     project = await owned_project(session, user, project_id)
     clauses = _filters(project.id, channel, is_sandbox, start, end, search)
+    if completed_only:
+        clauses.append(
+            select(Message.id)
+            .where(
+                Message.conversation_id == Conversation.id,
+                Message.role == "assistant",
+                Message.content != "",
+            )
+            .exists()
+        )
 
     total = await session.scalar(select(func.count()).select_from(Conversation).where(*clauses))
     result = await session.execute(

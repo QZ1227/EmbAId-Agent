@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EmbAId Page Chat settings</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+  body { max-width: 34rem; margin: 4rem auto; padding: 0 1.25rem; }
+  h1 { line-height: 1.2; }
+  label { display: block; margin-top: 1.25rem; font-weight: 600; }
+  input { box-sizing: border-box; width: 100%; margin-top: .25rem; padding: .6rem; font: inherit; }
+  small { display: block; margin-top: .25rem; }
+  button { margin: 1.25rem .5rem 0 0; padding: .5rem .8rem; font: inherit; }
+</style>
+<main>
+  <h1>EmbAId Page Chat</h1>
+  <p>Connect the extension to your self-hosted EmbAId API. Each question sends readable text from the current page to this API and the model provider configured for that project.</p>
+  <form>
+    <label for="origin">EmbAId API origin</label>
+    <input id="origin" type="url" placeholder="http://localhost:8000" required>
+    <label for="key">Project sandbox key</label>
+    <input id="key" type="password" autocomplete="off" placeholder="sbx_…" aria-describedby="key-hint">
+    <small id="key-hint">Use a dedicated sandbox key with the allowed origins list empty.</small>
+    <button type="submit">Save and allow API host</button>
+    <button type="button" id="clear">Disconnect</button>
+  </form>
+  <p id="status" role="status"></p>
+</main>
+<script type="module" src="options.js"></script>
+</html>

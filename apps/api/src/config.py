@@ -87,8 +87,6 @@ class Settings(BaseSettings):
     retrieval_candidates: int = 30
     retrieval_top_k: int = 6
     confidence_threshold: float = 0.35
-    semantic_cache_enabled: bool = True
-    semantic_cache_threshold: float = 0.95
     contextual_embedding_enabled: bool = True
     document_staleness_days: int = 180
 

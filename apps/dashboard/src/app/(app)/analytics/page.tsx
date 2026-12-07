@@ -112,7 +112,7 @@ function Report({ data, t, locale }: { data: Analytics; t: TranslateFn; locale: 
         </Card>
 
         <Card>
-          <CardHeader title={t("analytics.confidenceDist")} subtitle={t("analytics.confidenceHint")} />
+          <CardHeader title={t("analytics.confidenceDist")} info={t("analytics.confidenceHint")} />
           <CardBody>
             <Histogram
               ariaLabel={t("analytics.confidenceDist")}
@@ -145,10 +145,6 @@ function Report({ data, t, locale }: { data: Analytics; t: TranslateFn; locale: 
             )}
             <div className="viz-subhead">{t("analytics.efficiency")}</div>
             <dl className="mini-stats">
-              <div>
-                <dt>{t("analytics.cacheHitRate")}</dt>
-                <dd>{formatPercent(data.cache_hit_rate, locale)}</dd>
-              </div>
               <div>
                 <dt>{t("analytics.tokenUsage")}</dt>
                 <dd>{formatNumber(data.prompt_tokens + data.completion_tokens, locale)}</dd>
