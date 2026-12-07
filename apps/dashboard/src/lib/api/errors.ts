@@ -27,15 +27,16 @@ interface ErrorEnvelope {
 export function parseError(status: number, body: unknown): ApiError {
   if (body && typeof body === "object") {
     const detail = (body as ErrorEnvelope).detail;
+
     if (Array.isArray(detail)) {
-      const message = detail.find((item) => typeof item?.msg === "string")?.msg;
-      if (message) {
-        return new ApiError(status, "validation_error", message.replace(/^Value error, /, ""));
+      const messages = detail
+        .map((item) => item.msg?.replace(/^Value error,\s*/i, ""))
+        .filter((message): message is string => Boolean(message));
+
+      if (messages.length > 0) {
+        return new ApiError(status, "validation_error", messages.join("; "));
       }
-    } else if (detail && typeof detail === "object") {
-      return new ApiError(status, detail.code ?? "error", detail.message ?? "request failed");
-    }
-    if (typeof detail === "string") {
+    } else if (typeof detail === "string") {
       return new ApiError(status, "error", detail);
     } else if (detail && typeof detail === "object") {
       return new ApiError(
@@ -48,3 +49,4 @@ export function parseError(status: number, body: unknown): ApiError {
 
   return new ApiError(status, "error", `request failed with status ${status}`);
 }
+
