@@ -18,13 +18,18 @@ export class NetworkError extends Error {
 }
 
 interface ErrorEnvelope {
-  detail?: { code?: string; message?: string } | string;
+  detail?: { code?: string; message?: string } | { msg?: string }[] | string;
 }
 
 export function parseError(status: number, body: unknown): ApiError {
   if (body && typeof body === "object") {
     const detail = (body as ErrorEnvelope).detail;
-    if (detail && typeof detail === "object") {
+    if (Array.isArray(detail)) {
+      const message = detail.find((item) => typeof item?.msg === "string")?.msg;
+      if (message) {
+        return new ApiError(status, "validation_error", message.replace(/^Value error, /, ""));
+      }
+    } else if (detail && typeof detail === "object") {
       return new ApiError(status, detail.code ?? "error", detail.message ?? "request failed");
     }
     if (typeof detail === "string") {
