@@ -204,6 +204,7 @@ export const STYLES = `
 
 .log {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 18px 16px 8px;
@@ -569,15 +570,32 @@ export const STYLES = `
 
 /* ---------- starters ---------- */
 
-/* suggestions sit just above the composer: starter questions first, follow-up choices later */
+/* Keep the suggestions and composer together while the transcript scrolls. */
+.composer-footer {
+  display: flex;
+  flex-direction: column;
+  max-height: 65%;
+  min-height: 0;
+}
+.composer-footer > :not(.suggestions) { flex: none; }
+.suggestions {
+  max-height: min(128px, 24vh);
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 .tray {
   display: flex;
   flex-wrap: wrap;
+  align-items: flex-end;
   gap: 8px;
-  padding: 2px 16px 10px;
+  padding: 3px 12px 5px;
 }
+.tray + .tray .starter { border-style: dashed; }
 .tray:empty { display: none; }
 .starter {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   padding: 7px 12px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--paw-primary) 35%, var(--paw-border));
@@ -591,10 +609,11 @@ export const STYLES = `
   animation-delay: calc(var(--i, 0) * 60ms + 120ms);
   transition: background-color 150ms ease, color 150ms ease, transform 150ms var(--paw-ease);
 }
-.starter:active { transform: scale(0.97); }
+.starter:disabled { opacity: 0.6; cursor: wait; }
+.starter:enabled:active { transform: scale(0.97); }
 .starter:focus-visible { outline: 2px solid var(--paw-primary); outline-offset: 2px; }
 @media (hover: hover) and (pointer: fine) {
-  .starter:hover { background: var(--paw-primary); color: var(--paw-on-primary); border-color: var(--paw-primary); }
+  .starter:enabled:hover { background: var(--paw-primary); color: var(--paw-on-primary); border-color: var(--paw-primary); }
 }
 
 /* ---------- confidence and knowledge gaps ---------- */

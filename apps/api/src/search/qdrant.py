@@ -1,7 +1,7 @@
 """Qdrant search backend (SEARCH_BACKEND=qdrant, needs `uv sync --extra qdrant`).
 
-Two collections: chunks, holding a dense vector for semantic search and a sparse term vector
-for keyword search, and the semantic cache. Keyword search mirrors BM25: the API tokenizes text
+Chunks hold a dense vector for semantic search and a sparse term vector for keyword search.
+Keyword search mirrors BM25: the API tokenizes text
 with the same tokenizer as the other backends (jieba for Chinese), weights term frequency with
 BM25's saturation, and Qdrant applies inverse document frequency on the server (Modifier.IDF).
 Collections are created on first write, sized by the vectors actually received.
@@ -53,7 +53,6 @@ class QdrantBackend:
         url: str | None = None,
         api_key: str | None = None,
         collection_prefix: str | None = None,
-        cache_threshold: float | None = None,
     ) -> None:
         from qdrant_client import AsyncQdrantClient, models
 
@@ -69,10 +68,7 @@ class QdrantBackend:
         )
         prefix = collection_prefix or settings.qdrant_collection_prefix
         self._chunks = f"{prefix}_chunks"
-        self._cache = f"{prefix}_cache"
-        self._threshold = (
-            cache_threshold if cache_threshold is not None else settings.semantic_cache_threshold
-        )
+        self._legacy_cache = f"{prefix}_cache"
         self._ready: set[str] = set()
 
     # --- collections ----------------------------------------------------------
@@ -85,7 +81,7 @@ class QdrantBackend:
             return True
         return False
 
-    async def _ensure(self, name: str, dimensions: int, lexical: bool) -> None:
+    async def _ensure(self, name: str, dimensions: int) -> None:
         if await self._exists(name):
             return
         models = self._models
@@ -94,11 +90,9 @@ class QdrantBackend:
             vectors_config={
                 _DENSE: models.VectorParams(size=dimensions, distance=models.Distance.COSINE)
             },
-            sparse_vectors_config=(
-                {_LEXICAL: models.SparseVectorParams(modifier=models.Modifier.IDF)}
-                if lexical
-                else None
-            ),
+            sparse_vectors_config={
+                _LEXICAL: models.SparseVectorParams(modifier=models.Modifier.IDF)
+            },
         )
         if not self._local:  # payload indexes only exist on a Qdrant server
             for field in ("project_id", "document_id"):
@@ -128,7 +122,7 @@ class QdrantBackend:
         if not chunks:
             return
         models = self._models
-        await self._ensure(self._chunks, len(chunks[0].embedding), lexical=True)
+        await self._ensure(self._chunks, len(chunks[0].embedding))
         points = []
         for chunk in chunks:
             indices, values = _document_terms(chunk.text)
@@ -154,7 +148,7 @@ class QdrantBackend:
         await self._delete(self._chunks, self._filter(project_id, document_id))
 
     async def delete_project(self, project_id: str) -> None:
-        for collection in (self._chunks, self._cache):
+        for collection in (self._chunks, self._legacy_cache):
             await self._delete(collection, self._filter(project_id))
 
     async def _query(
@@ -199,32 +193,6 @@ class QdrantBackend:
             return []
         sparse = self._models.SparseVector(indices=indices, values=values)
         return self._hits(await self._query(self._chunks, sparse, _LEXICAL, project_id, limit))
-
-    # --- semantic cache -------------------------------------------------------
-
-    async def cache_upsert(self, project_id: str, entry_id: str, embedding: list[float]) -> None:
-        await self._ensure(self._cache, len(embedding), lexical=False)
-        await self._client.upsert(
-            self._cache,
-            points=[
-                self._models.PointStruct(
-                    id=_point_id(entry_id),
-                    vector={_DENSE: embedding},
-                    payload={"entry_id": entry_id, "project_id": project_id},
-                )
-            ],
-        )
-
-    async def cache_lookup(
-        self, project_id: str, embedding: list[float]
-    ) -> tuple[str, float] | None:
-        points = await self._query(self._cache, embedding, _DENSE, project_id, 1)
-        if not points or float(points[0].score) < self._threshold:
-            return None
-        return str(points[0].payload["entry_id"]), float(points[0].score)
-
-    async def cache_clear(self, project_id: str) -> None:
-        await self._delete(self._cache, self._filter(project_id))
 
     async def aclose(self) -> None:
         await self._client.close()

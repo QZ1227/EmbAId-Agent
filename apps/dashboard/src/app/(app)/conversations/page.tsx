@@ -1,33 +1,78 @@
 "use client";
 
-import { useState } from "react";
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useState } from "react";
 
 import { PageHeader, RequireProject } from "@/components/page";
-import { Badge, Card, CardBody, Input, LoadingBlock, StateBlock } from "@/components/ui";
+import { Badge, Button, Card, CardBody, InlineNotice, Input, LoadingBlock, StateBlock } from "@/components/ui";
 import { useAuth } from "@/lib/auth/context";
-import { errorMessage, useAsyncData, useDebounced } from "@/lib/hooks";
-import { useI18n, type Locale, type TranslateFn } from "@/lib/i18n";
+import { conversationHref, conversationTraceHref } from "@/lib/conversation-links";
 import { formatDateTime } from "@/lib/format";
+import { errorMessage, useAsyncData, useDebounced } from "@/lib/hooks";
+import { useI18n } from "@/lib/i18n";
+import styles from "./conversations.module.css";
 
-function List({ projectId, t, locale }: { projectId: string; t: TranslateFn; locale: Locale }) {
+function downloadCsv(csv: string, projectId: string) {
+  const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "conversations-" + projectId + ".csv";
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
+function List({ projectId, initialQuery }: { projectId: string; initialQuery: string }) {
+  const { t, locale } = useI18n();
   const { api } = useAuth();
-  const [query, setQuery] = useState("");
-  const debounced = useDebounced(query, 300);
+  const [query, setQuery] = useState(initialQuery);
+  const debounced = useDebounced(query.trim(), 300);
+  const filters = { project_id: projectId, q: debounced || undefined };
   const { data, loading, error } = useAsyncData(
-    () => api.conversations.list({ project_id: projectId, q: debounced || undefined }),
+    (signal) => api.conversations.list(filters, signal),
     [projectId, debounced],
   );
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+
+  async function exportCsv() {
+    setExportError(null);
+    setExporting(true);
+    try {
+      downloadCsv(await api.conversations.exportCsv(filters), projectId);
+    } catch (err) {
+      setExportError(errorMessage(t, err));
+    } finally {
+      setExporting(false);
+    }
+  }
 
   return (
     <Card>
       <CardBody>
         <div className="toolbar">
           <Input
+            type="search"
+            aria-label={t("conversations.searchLabel")}
             value={query}
             placeholder={t("conversations.searchPlaceholder")}
             onChange={(e) => setQuery(e.target.value)}
           />
+          <Button
+            type="button"
+            loading={exporting}
+            disabled={query.trim() !== debounced || loading || Boolean(error)}
+            onClick={() => void exportCsv()}
+          >
+            {t(exporting ? "conversations.exporting" : "conversations.export")}
+          </Button>
         </div>
+        {exportError && <div role="alert"><InlineNotice>{exportError}</InlineNotice></div>}
         {loading ? (
           <LoadingBlock label={t("common.loading")} />
         ) : error ? (
@@ -35,42 +80,120 @@ function List({ projectId, t, locale }: { projectId: string; t: TranslateFn; loc
         ) : !data || data.items.length === 0 ? (
           <StateBlock title={t("conversations.noConversations")} />
         ) : (
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>{t("common.name")}</th>
-                <th>{t("conversations.channel")}</th>
-                <th>{t("conversations.messagesCount", { count: "" })}</th>
-                <th>{t("conversations.started")}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.items.map((conversation) => (
-                <tr key={conversation.id}>
-                  <td>{conversation.title ?? conversation.id}</td>
-                  <td>
-                    <Badge tone={conversation.is_sandbox ? "warning" : "neutral"}>
-                      {conversation.is_sandbox ? t("conversations.sandbox") : conversation.channel}
-                    </Badge>
-                  </td>
-                  <td>{conversation.message_count}</td>
-                  <td>{formatDateTime(conversation.started_at, locale)}</td>
+          <div className={styles.tableScroll}>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">{t("common.name")}</th>
+                  <th scope="col">{t("conversations.channel")}</th>
+                  <th scope="col">{t("conversations.messageCountHeader")}</th>
+                  <th scope="col">{t("conversations.started")}</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {data.items.map((conversation) => (
+                  <tr key={conversation.id}>
+                    <td>
+                      <Link className={styles.link} href={conversationHref(conversation.id, debounced)}>
+                        {conversation.title || conversation.id}
+                      </Link>
+                    </td>
+                    <td>
+                      <Badge tone={conversation.is_sandbox ? "warning" : "neutral"}>
+                        {conversation.is_sandbox ? t("conversations.sandbox") : conversation.channel}
+                      </Badge>
+                    </td>
+                    <td>{conversation.message_count}</td>
+                    <td>{formatDateTime(conversation.started_at, locale)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </CardBody>
     </Card>
   );
 }
 
-export default function ConversationsPage() {
+function Detail({ id, projectId, query }: { id: string; projectId: string; query: string }) {
   const { t, locale } = useI18n();
+  const { api } = useAuth();
+  const { data, loading, error } = useAsyncData(
+    (signal) => api.conversations.get(id, signal),
+    [id],
+  );
+
+  if (loading) return <LoadingBlock label={t("common.loading")} />;
+  if (error) return <StateBlock title={t("common.loadFailed")} text={errorMessage(t, error)} />;
+  if (!data || data.project_id !== projectId) {
+    return <StateBlock title={t("conversations.notAvailable")} />;
+  }
+
+  return (
+    <Card>
+      <CardBody>
+        <h2 className={styles.title}>{data.title || data.id}</h2>
+        {data.messages.length === 0 ? (
+          <StateBlock title={t("conversations.noMessages")} />
+        ) : (
+          <ol className={styles.messages}>
+            {data.messages.map((message) => (
+              <li key={message.id} className={styles.message}>
+                <div className={styles.metadata}>
+                  <strong>{t("conversations." + (
+                    message.role === "assistant" || message.role === "user" ? message.role : "system"
+                  ))}</strong>
+                  <time dateTime={message.created_at}>{formatDateTime(message.created_at, locale)}</time>
+                  {message.role === "assistant" && (
+                    <Link className={styles.link} href={conversationTraceHref(message.id, data.id, query)}>
+                      {t("conversations.viewTrace")}
+                    </Link>
+                  )}
+                </div>
+                <p className={styles.content}>{message.content || t("conversations.emptyMessage")}</p>
+              </li>
+            ))}
+          </ol>
+        )}
+      </CardBody>
+    </Card>
+  );
+}
+
+function ConversationsContent() {
+  const { t } = useI18n();
+  const params = useSearchParams();
+  const id = params.get("id");
+  const query = params.get("q") ?? "";
+
   return (
     <>
-      <PageHeader title={t("conversations.title")} subtitle={t("conversations.subtitle")} />
-      <RequireProject>{(projectId) => <List projectId={projectId} t={t} locale={locale} />}</RequireProject>
+      <PageHeader
+        title={t("conversations.title")}
+        subtitle={t("conversations.subtitle")}
+        actions={id && (
+          <Link className={styles.link} href={conversationHref(null, query)}>
+            {t("conversations.backToList")}
+          </Link>
+        )}
+      />
+      <RequireProject>
+        {(projectId) => id ? (
+          <Detail key={projectId + "/" + id} id={id} projectId={projectId} query={query} />
+        ) : (
+          <List key={projectId} projectId={projectId} initialQuery={query} />
+        )}
+      </RequireProject>
     </>
+  );
+}
+
+export default function ConversationsPage() {
+  const { t } = useI18n();
+  return (
+    <Suspense fallback={<LoadingBlock label={t("common.loading")} />}>
+      <ConversationsContent />
+    </Suspense>
   );
 }

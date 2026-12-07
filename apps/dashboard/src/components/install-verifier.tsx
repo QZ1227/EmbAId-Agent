@@ -7,7 +7,7 @@ import { IconArrowRight, IconCheck } from "@/components/icons";
 import { Card } from "@/components/ui";
 import { formatDateTime } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import { LAUNCH_CHANGED_EVENT, useLaunchStatus } from "@/lib/launch";
+import { refreshLaunchStatus, useLaunchStatus } from "@/lib/launch";
 
 const POLL_MS = 4000;
 
@@ -18,8 +18,8 @@ export function InstallVerifier({ projectId }: { projectId: string }) {
 
   const live = data?.live ?? false;
   useEffect(() => {
-    if (live) window.dispatchEvent(new Event(LAUNCH_CHANGED_EVENT));
-  }, [live]);
+    if (live) refreshLaunchStatus(projectId);
+  }, [live, projectId]);
   const checks = [
     { label: t("verify.checkKey"), ok: data?.hasKey ?? false },
     { label: t("verify.checkOrigins"), ok: data?.hasOrigins ?? false },
@@ -28,7 +28,7 @@ export function InstallVerifier({ projectId }: { projectId: string }) {
 
   return (
     <Card className={live ? "verify is-live" : "verify"}>
-      <div id="verify" className="verify__inner" aria-live="polite">
+      <div id="verify" className="verify__inner launch-target" tabIndex={-1} aria-live="polite">
         <span className="verify__orb" aria-hidden>
           {live ? <IconCheck size={20} /> : <i />}
         </span>

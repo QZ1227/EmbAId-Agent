@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Response, status
+from fastapi import APIRouter, Header, Response, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +16,13 @@ from ..errors import NotFound
 router = APIRouter(prefix="/v1", tags=["api-keys"])
 
 KeyType = Literal["publishable", "secret", "sandbox"]
+
+
+class InvalidPublishableKey(NotFound):
+    code = "invalid_publishable_key"
+
+    def __init__(self) -> None:
+        super().__init__("active publishable key not found for this project")
 
 
 class ApiKeyCreate(BaseModel):
@@ -124,6 +131,30 @@ async def list_api_keys(
         select(ApiKey).where(ApiKey.project_id == project.id).order_by(ApiKey.created_at.desc())
     )
     return [_key_payload(key) for key in result.scalars().all()]
+
+
+@router.post("/projects/{project_id}/api-keys/verify-publishable", response_model=ApiKeyPayload)
+async def verify_publishable_api_key(
+    project_id: str,
+    user: CurrentUser,
+    session: SessionDep,
+    raw_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
+) -> ApiKeyPayload:
+    # Verify ownership first; the candidate key is never used as account authentication.
+    project = await owned_project(session, user, project_id)
+    if not raw_key or api_keys.key_type_of(raw_key) != "publishable":
+        raise InvalidPublishableKey()
+    key = await session.scalar(
+        select(ApiKey).where(
+            ApiKey.project_id == project.id,
+            ApiKey.key_hash == api_keys.hash_key(raw_key),
+            ApiKey.type == "publishable",
+            ApiKey.revoked_at.is_(None),
+        )
+    )
+    if key is None:
+        raise InvalidPublishableKey()
+    return _key_payload(key)
 
 
 @router.patch("/projects/{project_id}/api-keys/{key_id}", response_model=ApiKeyPayload)

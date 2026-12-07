@@ -16,6 +16,13 @@ function base({ size = 18, ...props }: IconProps) {
   };
 }
 
+export const IconInfo = (p: IconProps) => (
+  <svg {...base(p)}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 11v5m0-8h.01" />
+  </svg>
+);
+
 export const IconChevronDown = (p: IconProps) => (
   <svg {...base(p)}>
     <path d="m6 9 6 6 6-6" />

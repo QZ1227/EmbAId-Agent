@@ -1,0 +1,1316 @@
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from rich.console import Console
+from setup_cli.core.commands import CommandResult, _child_environment, run_command
+from setup_cli.core.http import (
+    NoRedirectHandler,
+    open_without_redirect,
+    validate_loopback_http_url,
+)
+from setup_cli.core.models import CheckResult, DoctorReport, Status
+from setup_cli.core.versions import at_least, is_prerelease, parse_version
+from setup_cli.deployments.local import (
+    LocalDeployment,
+    _api_dependencies,
+    _api_venv_python,
+    _config_check,
+    _frontend_dependencies,
+    _python_tool_check,
+    _service,
+    _tool,
+    read_env,
+    run_diagnostics,
+)
+from setup_cli.doctor import main
+from setup_cli.platforms import darwin, get_platform_adapter
+from setup_cli.platforms.darwin import DarwinPlatformAdapter
+from setup_cli.platforms.unsupported import UnsupportedPlatformAdapter
+from setup_cli.providers.ollama import (
+    canonical_model_name,
+    check_model,
+    check_service,
+    fetch_models,
+)
+from setup_cli.ui.json_output import render_json
+from setup_cli.ui.terminal import render_terminal
+
+
+def _api_venv_layout(root: Path) -> tuple[Path, Path]:
+    """Create the host's expected API venv paths for mocked probe tests."""
+    venv = root / "apps/api/.venv"
+    if sys.platform == "win32":
+        return venv / "Scripts/python.exe", venv / "Lib/site-packages"
+    return (
+        venv / "bin/python",
+        venv / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages",
+    )
+
+
+class VersionTests(unittest.TestCase):
+    def test_version_parse_and_compatibility(self):
+        self.assertEqual(parse_version("v22.3.1"), (22, 3, 1))
+        self.assertIsNone(parse_version("unknown"))
+        self.assertTrue(at_least("22.1", "20"))
+        self.assertFalse(at_least("18.9", "20"))
+        self.assertFalse(at_least("20.0.0-rc.1", "20"))
+        self.assertIsNone(at_least("unknown", "20"))
+
+    def test_tool_versions_and_requirements_keep_consistent_formats(self):
+        from setup_cli.core.commands import CommandResult
+
+        with patch(
+            "setup_cli.deployments.local.run_command",
+            return_value=CommandResult("node", 0, "v22.2.0"),
+        ):
+            self.assertEqual(
+                _tool("tool.node", ["node", "--version"], True, "20").required_version,
+                ">=20",
+            )
+
+    def test_prerelease_versions_are_preserved_and_not_accepted_as_releases(self):
+        cases = (
+            ("node", "v20.0.0-rc.1", "20", False),
+            ("node", "v20.0.0-nightly.1", "20", False),
+            ("python", "Python 3.13.0rc1", "3.13", False),
+            ("pnpm", "10.33.0-rc.1", "10.33.0", False),
+            ("node", "v20.0.0", "20", True),
+            ("python", "Python 3.13.0", "3.13", True),
+            ("pnpm", "10.33.0", "10.33.0", True),
+            ("node", "v19.9.9", "20", False),
+            ("node", "v21.0.0", "20", True),
+        )
+        for tool, output, required, compatible in cases:
+            with self.subTest(tool=tool, output=output):
+                with patch(
+                    "setup_cli.deployments.local.run_command",
+                    return_value=CommandResult(tool, 0, output),
+                ):
+                    check = _tool(
+                        "tool.pnpm" if tool == "pnpm" else f"tool.{tool}",
+                        [tool, "--version"],
+                        True,
+                        required,
+                        exact=tool == "pnpm",
+                    )
+                self.assertEqual(check.detected_version, output.removeprefix("Python ").removeprefix("v"))
+                self.assertEqual(check.status, Status.PASS if compatible else Status.FAIL)
+                prerelease = any(
+                    marker in output.lower() for marker in ("-rc", "rc1", "nightly")
+                )
+                self.assertEqual(is_prerelease(check.detected_version or ""), prerelease)
+        with patch(
+            "setup_cli.deployments.local.run_command",
+            return_value=CommandResult("pnpm", None, error="not_found"),
+        ):
+            self.assertEqual(
+                _tool(
+                    "tool.pnpm", ["pnpm", "--version"], True, "10.33.0", True
+                ).required_version,
+                "==10.33.0",
+            )
+
+
+class PlatformTests(unittest.TestCase):
+    @patch.object(darwin.platform, "system", return_value="Windows")
+    @patch.object(darwin.platform, "machine", return_value="AMD64")
+    def test_unsupported_platform_is_boolean_and_required_unverified(self, *_):
+        info, check = darwin.identify()
+        self.assertIs(info["supported"], False)
+        self.assertTrue(check.required)
+        self.assertEqual(DoctorReport(info, [check]).exit_code, 3)
+
+    @patch.object(darwin.platform, "system", return_value="Darwin")
+    @patch.object(darwin.platform, "machine", return_value="arm64")
+    def test_apple_silicon_is_supported(self, *_):
+        self.assertIs(darwin.identify()[0]["supported"], True)
+
+    @patch.object(darwin.platform, "system", return_value="Darwin")
+    @patch.object(darwin.platform, "machine", return_value="arm64")
+    def test_darwin_adapter_reports_supported_apple_silicon(self, *_):
+        info, check = DarwinPlatformAdapter().identify()
+        self.assertIs(info["supported"], True)
+        self.assertEqual(check.check_id, "platform.support")
+        self.assertEqual(check.status, Status.PASS)
+
+    def test_platform_selection_uses_explicit_unsupported_adapter(self):
+        adapter = get_platform_adapter("Windows")
+        self.assertIsInstance(adapter, UnsupportedPlatformAdapter)
+        with patch(
+            "setup_cli.platforms.unsupported.platform.system",
+            return_value="Windows",
+        ):
+            info, check = adapter.identify()
+        self.assertEqual(info["operating_system"], "Windows")
+        self.assertIs(info["supported"], False)
+        self.assertEqual(check.status, Status.WARNING)
+        self.assertEqual(DoctorReport(info, [check]).exit_code, 3)
+
+    def test_platform_selection_uses_darwin_adapter(self):
+        self.assertIsInstance(get_platform_adapter("Darwin"), DarwinPlatformAdapter)
+
+
+class PythonRuntimeTests(unittest.TestCase):
+    def make_venv_python(self, root: Path, windows: bool = False) -> Path:
+        executable = (
+            root / "apps/api/.venv/Scripts/python.exe"
+            if windows
+            else root / "apps/api/.venv/bin/python"
+        )
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        executable.touch()
+        return executable
+
+    def test_api_python_313_takes_precedence_over_path_python_39(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            api_python = self.make_venv_python(root)
+            with (
+                patch(
+                    "setup_cli.deployments.local.run_command",
+                    return_value=CommandResult(str(api_python), 0, "Python 3.13.4"),
+                ) as run,
+                patch(
+                    "setup_cli.deployments.local._find_python",
+                    return_value="python3",
+                ) as find_python,
+            ):
+                check = _python_tool_check(root, "3.13")
+        self.assertEqual(check.status, Status.PASS)
+        self.assertEqual(check.detected_version, "3.13.4")
+        self.assertEqual(run.call_args.args[0][0], str(api_python))
+        find_python.assert_not_called()
+        self.assertEqual(DoctorReport({}, [check]).exit_code, 0)
+
+    def test_incompatible_api_python_is_not_masked_by_compatible_path_python(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            api_python = self.make_venv_python(root)
+            with (
+                patch(
+                    "setup_cli.deployments.local.run_command",
+                    return_value=CommandResult(str(api_python), 0, "Python 3.12.8"),
+                ) as run,
+                patch(
+                    "setup_cli.deployments.local._find_python",
+                    return_value="python3",
+                ) as find_python,
+            ):
+                check = _python_tool_check(root, "3.13")
+        self.assertEqual(check.status, Status.FAIL)
+        self.assertEqual(check.detected_version, "3.12.8")
+        self.assertEqual(check.required_version, ">=3.13")
+        self.assertEqual(run.call_args.args[0][0], str(api_python))
+        find_python.assert_not_called()
+        self.assertEqual(DoctorReport({}, [check]).exit_code, 1)
+
+    def test_api_python_passes_when_path_has_no_python(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            api_python = self.make_venv_python(root)
+            with (
+                patch(
+                    "setup_cli.deployments.local.run_command",
+                    return_value=CommandResult(str(api_python), 0, "Python 3.13.1"),
+                ),
+                patch(
+                    "setup_cli.deployments.local._find_python",
+                    side_effect=AssertionError("PATH fallback should not be used"),
+                ),
+            ):
+                check = _python_tool_check(root, "3.13")
+        self.assertEqual(check.status, Status.PASS)
+
+    def test_path_python_is_used_when_api_venv_is_absent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                patch(
+                    "setup_cli.deployments.local._find_python",
+                    return_value="python3",
+                ),
+                patch(
+                    "setup_cli.deployments.local.run_command",
+                    return_value=CommandResult("python3", 0, "Python 3.13.2"),
+                ) as run,
+            ):
+                check = _python_tool_check(root, "3.13")
+        self.assertEqual(check.status, Status.PASS)
+        self.assertEqual(run.call_args.args[0], ["python3", "--version"])
+
+    def test_old_path_python_fails_when_api_venv_is_absent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                patch(
+                    "setup_cli.deployments.local._find_python",
+                    return_value="python3",
+                ),
+                patch(
+                    "setup_cli.deployments.local.run_command",
+                    return_value=CommandResult("python3", 0, "Python 3.9.18"),
+                ),
+            ):
+                check = _python_tool_check(root, "3.13")
+        self.assertEqual(check.status, Status.FAIL)
+        self.assertEqual(check.detected_version, "3.9.18")
+        self.assertEqual(DoctorReport({}, [check]).exit_code, 1)
+
+    def test_api_venv_execution_error_does_not_fall_back_to_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            api_python = self.make_venv_python(root)
+            with (
+                patch(
+                    "setup_cli.deployments.local.run_command",
+                    return_value=CommandResult(
+                        str(api_python), None, error="execution_failed"
+                    ),
+                ) as run,
+                patch(
+                    "setup_cli.deployments.local._find_python",
+                    side_effect=AssertionError("broken venv must not fall back"),
+                ),
+            ):
+                check = _python_tool_check(root, "3.13")
+        self.assertEqual(check.status, Status.ERROR)
+        self.assertEqual(DoctorReport({}, [check]).exit_code, 2)
+        self.assertNotIn(str(api_python), check.message + check.recommendation)
+        self.assertEqual(run.call_args.args[0][0], str(api_python))
+
+    def test_all_python_interpreters_missing_is_a_failure(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "setup_cli.deployments.local._find_python",
+                return_value="python3",
+            ),
+            patch(
+                "setup_cli.deployments.local.run_command",
+                return_value=CommandResult("python3", None, error="not_found"),
+            ),
+        ):
+            check = _python_tool_check(Path(directory), "3.13")
+        self.assertEqual(check.status, Status.FAIL)
+        self.assertEqual(DoctorReport({}, [check]).exit_code, 1)
+
+    def test_windows_api_venv_python_path_is_recognized(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            api_python = self.make_venv_python(root, windows=True)
+            self.assertEqual(_api_venv_python(root), api_python)
+            with patch(
+                "setup_cli.deployments.local.run_command",
+                return_value=CommandResult(str(api_python), 0, "Python 3.13.3"),
+            ) as run:
+                check = _python_tool_check(root, "3.13")
+        self.assertEqual(check.status, Status.PASS)
+        self.assertEqual(run.call_args.args[0][0], str(api_python))
+
+
+class CommandTests(unittest.TestCase):
+    def test_run_command_uses_requested_cwd_without_changing_process_cwd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory)
+            before = Path.cwd()
+            with patch("setup_cli.core.commands.shutil.which", return_value=sys.executable):
+                result = run_command([sys.executable, "-c", "import os; print(os.getcwd())"], cwd=target)
+            self.assertEqual(Path(result.stdout.strip()).resolve(), target.resolve())
+            self.assertEqual(Path.cwd(), before)
+
+    def test_relative_path_executable_is_anchored_by_shared_runner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "target"
+            target.mkdir()
+            before = Path.cwd()
+            original_path = os.environ.get("PATH")
+            with (
+                patch("setup_cli.core.commands.shutil.which", return_value="./corepack-shim"),
+                patch("setup_cli.core.commands.subprocess.Popen") as popen,
+                patch(
+                    "setup_cli.core.commands.Path.resolve",
+                    side_effect=AssertionError("the executable shim must not be dereferenced"),
+                ) as resolve,
+            ):
+                process = popen.return_value
+                process.stdout = io.BytesIO(b"")
+                process.stderr = io.BytesIO(b"")
+                process.wait.return_value = 0
+                process.returncode = 0
+                result = run_command(["doctor-probe", "--version"], cwd=target)
+
+            invoked_executable = popen.call_args.args[0][0]
+            self.assertEqual(invoked_executable, os.path.abspath("./corepack-shim"))
+            self.assertTrue(invoked_executable.endswith("corepack-shim"))
+            self.assertEqual(popen.call_args.kwargs["cwd"], target)
+            self.assertEqual(Path.cwd(), before)
+            self.assertEqual(os.environ.get("PATH"), original_path)
+            resolve.assert_not_called()
+            self.assertEqual(result.returncode, 0)
+
+    @unittest.skipUnless(os.name == "posix", "uses a POSIX shell script and symlink")
+    def test_relative_path_executable_is_anchored_before_child_cwd_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            origin = Path(directory) / "origin"
+            target = Path(directory) / "target"
+            origin.mkdir()
+            target.mkdir()
+            real_executable = origin / "doctor-probe-real"
+            real_executable.write_text(
+                "#!/bin/sh\nprintf '%s' \"$0\"\n", encoding="utf-8"
+            )
+            real_executable.chmod(0o755)
+            try:
+                (origin / "doctor-probe").symlink_to(real_executable.name)
+            except OSError as error:
+                self.skipTest(f"symlink creation is unavailable: {error}")
+            target_executable = target / "doctor-probe"
+            target_executable.write_text(
+                "#!/bin/sh\nprintf 'target'\n", encoding="utf-8"
+            )
+            target_executable.chmod(0o755)
+
+            code = (
+                "from pathlib import Path; "
+                "from setup_cli.core.commands import run_command; "
+                "import sys; "
+                "result=run_command(['doctor-probe'], cwd=Path(sys.argv[1])); "
+                "print(result.stdout.strip())"
+            )
+            child_env = dict(os.environ, PATH=".")
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", code, str(target)],
+                cwd=origin,
+                env=child_env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            )
+        invoked_path = Path(result.stdout.strip())
+        self.assertEqual(invoked_path.parent.resolve(), origin.resolve())
+        self.assertEqual(invoked_path.name, "doctor-probe")
+
+    def test_missing_command(self):
+        with patch("setup_cli.core.commands.shutil.which", return_value=None):
+            self.assertEqual(run_command(["missing"]).error, "not_found")
+
+    def test_command_executes_without_shell_and_captures_output(self):
+        result = run_command([sys.executable, "-c", "print('safe')"])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "safe")
+
+    def test_command_nonzero_exit_is_preserved(self):
+        result = run_command([sys.executable, "-c", "raise SystemExit(7)"])
+        self.assertEqual(result.returncode, 7)
+
+    def test_timeout_is_reported(self):
+        result = run_command(
+            [sys.executable, "-c", "import time; time.sleep(2)"], timeout=0.05
+        )
+        self.assertTrue(result.timed_out)
+
+    def test_child_environment_filters_secrets_and_disables_corepack_network(self):
+        with patch.dict(
+            os.environ,
+            {"PATH": "/bin", "OPENAI_API_KEY": "secret", "PYTHONPATH": "/evil"},
+            clear=True,
+        ):
+            env = _child_environment()
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertNotIn("PYTHONPATH", env)
+        self.assertEqual(env["COREPACK_ENABLE_NETWORK"], "0")
+
+    def test_output_capture_is_bounded(self):
+        result = run_command([sys.executable, "-c", "print('x'*10000)"])
+        self.assertLessEqual(len(result.stdout.encode()), 1000)
+
+    def test_tool_absence_and_version_mismatch(self):
+        from setup_cli.core.commands import CommandResult
+
+        with patch(
+            "setup_cli.deployments.local.run_command",
+            return_value=CommandResult("brew", None, error="not_found"),
+        ):
+            self.assertEqual(
+                _tool("tool.homebrew", ["brew", "--version"], False).status,
+                Status.WARNING,
+            )
+        with patch(
+            "setup_cli.deployments.local.run_command",
+            return_value=CommandResult("node", 0, "v18.0.0"),
+        ):
+            check = _tool("tool.node", ["node", "--version"], True, "20")
+            self.assertEqual(check.status, Status.FAIL)
+            self.assertEqual(check.required_version, ">=20")
+        with patch(
+            "setup_cli.deployments.local.run_command",
+            return_value=CommandResult("pnpm", 0, "10.32.0"),
+        ):
+            check = _tool("tool.pnpm", ["pnpm", "--version"], True, "10.33.0", True)
+            self.assertEqual(check.status, Status.FAIL)
+            self.assertEqual(check.required_version, "==10.33.0")
+        with patch(
+            "setup_cli.deployments.local.run_command",
+            return_value=CommandResult("node", 0, ""),
+        ):
+            self.assertEqual(
+                _tool("tool.node", ["node", "--version"], True, "20").status,
+                Status.WARNING,
+            )
+
+
+class ConfigurationTests(unittest.TestCase):
+    @staticmethod
+    def add_api_settings(path: Path) -> None:
+        settings = path.parent / "src/config.py"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(
+            "class Settings:\n"
+            "    jwt_secret: str = 'test-default'\n"
+            "    default_chat_provider: str = 'anthropic'\n"
+            "    default_chat_model: str = 'chat-default'\n"
+            "    default_embedding_provider: str = 'openai'\n"
+            "    default_embedding_model: str = 'embedding-default'\n"
+            "    ollama_base_url: str = 'http://localhost:11434'\n",
+            encoding="utf-8",
+        )
+
+    def test_dotenv_export_quotes_interpolation_comments_and_control_characters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            self.add_api_settings(path)
+            path.write_text(
+                (
+                    'export EMPTY\nexport BASE="hello world"\nVALUE="${BASE}!"\n'
+                    "BRACED=${BASE}\n"
+                    "FALLBACK=${UNSET:-fallback}\nEMPTY_VALUE=\n"
+                    "EMPTY_FALLBACK=${EMPTY_VALUE:-fallback}\n"
+                    "UNQUOTED=$BASE # comment\nCTRL=ok\x1b[31m\n"
+                ),
+                encoding="utf-8",
+            )
+            values = read_env(path, {})
+        self.assertEqual(values["VALUE"], "hello world!")
+        self.assertEqual(values["BRACED"], "hello world")
+        self.assertNotIn("EMPTY", values)
+        self.assertEqual(values["FALLBACK"], "fallback")
+        self.assertEqual(values["EMPTY_FALLBACK"], "")
+        self.assertEqual(values["UNQUOTED"], "$BASE")
+        self.assertNotIn("\x1b", values["CTRL"])
+
+    def test_hash_values_match_api_validator_default_semantics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            self.add_api_settings(path)
+            path.write_text(
+                'DEFAULT_CHAT_MODEL= # inline note\n'
+                'DEFAULT_EMBEDDING_MODEL=#literal\n'
+                'DEFAULT_CHAT_PROVIDER=" # quoted"\n'
+                'CUSTOM_EMPTY=\nCUSTOM_HASH=#literal\nTRAILING=value # note\n'
+                'OLLAMA_BASE_URL=http://localhost:11434 # trailing note\n',
+                encoding="utf-8",
+            )
+            env_status, checks, values = _config_check(path, {})
+        self.assertEqual(env_status.status, Status.PASS)
+        required = next(check for check in checks if check.check_id == "config.required")
+        self.assertEqual(required.status, Status.PASS)
+        self.assertEqual(values["DEFAULT_CHAT_MODEL"], "chat-default")
+        self.assertEqual(values["DEFAULT_EMBEDDING_MODEL"], "embedding-default")
+        self.assertEqual(values["DEFAULT_CHAT_PROVIDER"], "anthropic")
+        self.assertEqual(values["CUSTOM_EMPTY"], "")
+        self.assertEqual(values["CUSTOM_HASH"], "#literal")
+        self.assertEqual(values["TRAILING"], "value")
+        self.assertEqual(values["OLLAMA_BASE_URL"], "http://localhost:11434")
+
+    def test_process_environment_hash_value_overrides_dotenv_then_uses_api_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            self.add_api_settings(path)
+            path.write_text("DEFAULT_CHAT_MODEL=file-model\n", encoding="utf-8")
+            _, checks, values = _config_check(path, {"DEFAULT_CHAT_MODEL": "# env note"})
+        required = next(check for check in checks if check.check_id == "config.required")
+        self.assertEqual(required.status, Status.PASS)
+        self.assertEqual(values["DEFAULT_CHAT_MODEL"], "chat-default")
+
+    def test_environment_overrides_dotenv_case_insensitively(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            self.add_api_settings(path)
+            path.write_text("DEFAULT_CHAT_PROVIDER=ollama\n", encoding="utf-8")
+            values = read_env(path, {"default_chat_provider": "openai"})
+        self.assertEqual(values["DEFAULT_CHAT_PROVIDER"], "openai")
+
+    def test_env_missing_is_warning_and_api_defaults_apply(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            self.add_api_settings(path)
+            status, checks, values = _config_check(path, {})
+            self.assertFalse(path.exists())
+        self.assertEqual(status.status, Status.WARNING)
+        self.assertEqual(checks[0].status, Status.PASS)
+        self.assertEqual(values["DEFAULT_CHAT_PROVIDER"], "anthropic")
+
+    def test_required_empty_fields_and_provider_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            self.add_api_settings(path)
+            path.write_text(
+                "DEFAULT_CHAT_MODEL=\nDEFAULT_EMBEDDING_MODEL=\nDEFAULT_CHAT_PROVIDER=ollama\nDEFAULT_EMBEDDING_PROVIDER=ollama\n",
+                encoding="utf-8",
+            )
+            _, checks, _ = _config_check(path, {})
+        self.assertEqual(checks[0].status, Status.FAIL)
+        self.assertEqual(checks[1].status, Status.PASS)
+
+    def test_empty_model_interpolation_fails_even_when_fallback_model_exists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            self.add_api_settings(path)
+            path.write_text(
+                "FALLBACK_MODEL=\n"
+                "DEFAULT_CHAT_PROVIDER=ollama\n"
+                "DEFAULT_EMBEDDING_PROVIDER=ollama\n"
+                "DEFAULT_CHAT_MODEL=${FALLBACK_MODEL:-llama3}\n"
+                "DEFAULT_EMBEDDING_MODEL=nomic-embed-text\n",
+                encoding="utf-8",
+            )
+            env_check, config_checks, values = _config_check(path, {})
+
+        self.assertEqual(values["DEFAULT_CHAT_MODEL"], "")
+        self.assertEqual(config_checks[0].status, Status.FAIL)
+        self.assertEqual(config_checks[1].status, Status.PASS)
+        fallback_model = check_model(
+            "llama3", ["llama3:latest"], "ollama.chat_model", "provider"
+        )
+        self.assertEqual(fallback_model.status, Status.PASS)
+        skipped_configured_model = CheckResult(
+            "ollama.chat_model",
+            "provider",
+            Status.SKIPPED,
+            "No configured chat model to check.",
+        )
+        report = DoctorReport(
+            {"supported": True}, [env_check, *config_checks, skipped_configured_model]
+        )
+        self.assertEqual(report.exit_code, 1)
+
+    def test_secrets_never_appear_in_check_results(self):
+        secret = "SYNTHETIC_SECRET_001"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            path.write_text(f"JWT_SECRET={secret}\n", encoding="utf-8")
+            original = path.read_bytes()
+            env_check, checks, _ = _config_check(path, {})
+            rendered = render_json(DoctorReport({}, [env_check, *checks]))
+            self.assertNotIn(secret, rendered)
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_unreadable_env_is_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            path.touch()
+            with patch.object(Path, "read_text", side_effect=PermissionError):
+                check, config, values = _config_check(path)
+        self.assertEqual(check.status, Status.ERROR)
+        self.assertFalse(config)
+        self.assertFalse(values)
+
+
+class HttpTests(unittest.TestCase):
+    def test_only_http_loopback_urls_are_accepted(self):
+        self.assertEqual(
+            validate_loopback_http_url("http://localhost:11434/"),
+            ("http://127.0.0.1:11434", None),
+        )
+        self.assertEqual(
+            validate_loopback_http_url("https://[::1]:11434/"),
+            ("https://[::1]:11434", None),
+        )
+        for url in (
+            "file:///etc/passwd",
+            "ftp://127.0.0.1",
+            "http://example.com",
+            "http://user:pass@localhost",
+            "http://localhost/path\nX: y",
+        ):
+            with self.subTest(url=url):
+                self.assertIsNotNone(validate_loopback_http_url(url)[1])
+
+    def test_proxy_is_disabled_and_redirect_handler_rejects_redirects(self):
+        with patch("setup_cli.core.http.urllib.request.build_opener") as build:
+            opener = MagicMock()
+            build.return_value = opener
+            request = MagicMock()
+            open_without_redirect(request, 1.0)
+            handlers = build.call_args.args
+            self.assertEqual(handlers[0].proxies, {})
+            self.assertIs(handlers[1], NoRedirectHandler)
+        handler = NoRedirectHandler()
+        self.assertIsNone(
+            handler.redirect_request(None, None, 302, "Found", {}, "http://127.0.0.1/")
+        )
+
+    @patch("setup_cli.providers.ollama.open_without_redirect")
+    def test_ollama_models_response_and_unreachable_service(self, open_request):
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = (
+            b'{"models":[{"name":"llama3:latest"}]}'
+        )
+        open_request.return_value = response
+        self.assertEqual(
+            fetch_models("http://localhost:11434"), (["llama3:latest"], None)
+        )
+        self.assertEqual(
+            open_request.call_args.args[0].full_url,
+            "http://127.0.0.1:11434/api/tags",
+        )
+        self.assertEqual(open_request.call_args.kwargs["timeout"], 3.0)
+        self.assertEqual(check_service("http://localhost:11434")[0].status, Status.PASS)
+        open_request.side_effect = TimeoutError()
+        self.assertEqual(fetch_models("http://localhost:11434"), (None, "unreachable"))
+
+    def test_stopped_optional_api_and_dashboard_are_warnings(self):
+        with patch(
+            "setup_cli.deployments.local.open_without_redirect",
+            side_effect=OSError("offline"),
+        ):
+            api = _service("service.api", "http://127.0.0.1:8000/health", False)
+            dashboard = _service("service.frontend", "http://127.0.0.1:3000/", False)
+        self.assertEqual(api.status, Status.WARNING)
+        self.assertEqual(dashboard.status, Status.WARNING)
+        self.assertEqual(DoctorReport({}, [api, dashboard]).exit_code, 0)
+
+
+class OllamaModelTests(unittest.TestCase):
+    def test_model_tag_and_namespace_matching(self):
+        self.assertEqual(canonical_model_name("llama3"), "llama3:latest")
+        self.assertEqual(
+            canonical_model_name("registry.example/team/model"),
+            "registry.example/team/model:latest",
+        )
+        self.assertEqual(
+            check_model(
+                "llama3", ["llama3:latest"], "ollama.chat_model", "provider"
+            ).status,
+            Status.PASS,
+        )
+        self.assertEqual(
+            check_model(
+                "llama3", ["llama3:8b"], "ollama.chat_model", "provider"
+            ).status,
+            Status.FAIL,
+        )
+        self.assertEqual(
+            check_model(
+                "llama3:8b", ["llama3:latest"], "ollama.chat_model", "provider"
+            ).status,
+            Status.FAIL,
+        )
+        self.assertEqual(
+            check_model(
+                "team/model:Q4", ["team/model:Q4"], "ollama.chat_model", "provider"
+            ).status,
+            Status.PASS,
+        )
+
+
+class DependencyTests(unittest.TestCase):
+    def test_local_deployment_accepts_provider_injection(self):
+        provider = object()
+        self.assertIs(LocalDeployment(provider).provider, provider)
+
+    def test_local_deployment_uses_injected_platform_adapter(self):
+        platform_check = CheckResult(
+            "platform.support", "platform", Status.PASS, "Injected platform"
+        )
+        platform_adapter = MagicMock()
+        platform_adapter.identify.return_value = (
+            {"operating_system": "SyntheticOS", "supported": True},
+            platform_check,
+        )
+        provider = MagicMock()
+        ordinary_check = CheckResult("ok", "test", Status.PASS, "ok")
+        config_status = CheckResult(
+            "config.env", "configuration", Status.WARNING, "missing", required=False
+        )
+        config_checks = [
+            CheckResult("config.required", "configuration", Status.PASS, "ok"),
+            CheckResult("config.provider", "configuration", Status.WARNING, "outside"),
+        ]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "package.json").write_text(
+                '{"packageManager":"pnpm@10.33.0","engines":{"node":">=20"}}',
+                encoding="utf-8",
+            )
+            (root / "apps/api").mkdir(parents=True)
+            (root / "apps/api/pyproject.toml").write_text(
+                '[project]\nrequires-python = ">=3.13"\n', encoding="utf-8"
+            )
+            with (
+                patch("setup_cli.deployments.local._tool", return_value=ordinary_check),
+                patch(
+                    "setup_cli.deployments.local._frontend_dependencies",
+                    return_value=ordinary_check,
+                ),
+                patch(
+                    "setup_cli.deployments.local._api_dependencies",
+                    return_value=ordinary_check,
+                ),
+                patch(
+                    "setup_cli.deployments.local._config_check",
+                    return_value=(config_status, config_checks, {}),
+                ),
+                patch(
+                    "setup_cli.deployments.local._service",
+                    return_value=ordinary_check,
+                ),
+                patch(
+                    "setup_cli.platforms.darwin.identify",
+                    side_effect=AssertionError("Darwin implementation was called"),
+                ),
+            ):
+                info, checks = LocalDeployment(provider, platform_adapter).diagnose(root)
+
+        platform_adapter.identify.assert_called_once_with()
+        self.assertEqual(info["operating_system"], "SyntheticOS")
+        self.assertIn(platform_check, checks)
+
+    def test_local_deployment_selects_default_platform_adapter(self):
+        with patch(
+            "setup_cli.deployments.local.get_platform_adapter",
+            return_value=object(),
+        ) as select_adapter:
+            deployment = LocalDeployment()
+        select_adapter.assert_called_once_with()
+        self.assertIs(deployment.platform_adapter, select_adapter.return_value)
+
+    def test_frontend_dependency_probe_states(self):
+        from setup_cli.core.commands import CommandResult
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch(
+                "setup_cli.deployments.local.run_command",
+                return_value=CommandResult("node", 0),
+            ):
+                self.assertEqual(_frontend_dependencies(root).status, Status.PASS)
+            with patch(
+                "setup_cli.deployments.local.run_command",
+                return_value=CommandResult("node", 1),
+            ):
+                self.assertEqual(_frontend_dependencies(root).status, Status.FAIL)
+            with patch(
+                "setup_cli.deployments.local.run_command",
+                return_value=CommandResult(
+                    "node", None, error="timeout", timed_out=True
+                ),
+            ):
+                self.assertEqual(_frontend_dependencies(root).status, Status.ERROR)
+
+    def test_api_dependency_probe_requires_existing_venv(self):
+        from setup_cli.core.commands import CommandResult
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(_api_dependencies(root).status, Status.FAIL)
+            python, site_packages = _api_venv_layout(root)
+            python.parent.mkdir(parents=True)
+            python.touch()
+            site_packages.mkdir(parents=True)
+            with patch(
+                "setup_cli.deployments.local.run_command",
+                return_value=CommandResult(str(python), 0, "\n"),
+            ) as command:
+                self.assertEqual(_api_dependencies(root).status, Status.PASS)
+                self.assertIn("-B", command.call_args.args[0])
+            with patch(
+                "setup_cli.deployments.local.run_command",
+                return_value=CommandResult(
+                    str(python), None, error="timeout", timed_out=True
+                ),
+            ):
+                self.assertEqual(_api_dependencies(root).status, Status.ERROR)
+
+    def test_api_probe_distinguishes_missing_packages_from_execution_errors(self):
+        cases = (
+            (CommandResult("python", 0, "\n"), Status.PASS, 0),
+            (CommandResult("python", 1, "fastapi,faiss\n"), Status.FAIL, 1),
+            (
+                CommandResult("python", 126, "SECRET_STDOUT", "SECRET_STDERR"),
+                Status.ERROR,
+                2,
+            ),
+            (CommandResult("python", None, error="not_found"), Status.ERROR, 2),
+            (CommandResult("python", 2, "unexpected\n"), Status.ERROR, 2),
+            (CommandResult("python", 1, "Traceback: unexpected\n"), Status.ERROR, 2),
+            (
+                CommandResult("python", 1, "fastapi\n", "unexpected warning"),
+                Status.ERROR,
+                2,
+            ),
+            (CommandResult("python", 0, "unexpected output\n"), Status.ERROR, 2),
+        )
+        from setup_cli.locales import localize_check
+
+        for result, expected_status, expected_exit in cases:
+            with self.subTest(result=result):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    python, site_packages = _api_venv_layout(root)
+                    python.parent.mkdir(parents=True)
+                    python.touch()
+                    site_packages.mkdir(parents=True)
+                    with patch(
+                        "setup_cli.deployments.local.run_command", return_value=result
+                    ):
+                        check = _api_dependencies(root)
+
+                self.assertEqual(check.status, expected_status)
+                self.assertEqual(DoctorReport({}, [check]).exit_code, expected_exit)
+                if expected_status == Status.ERROR:
+                    self.assertEqual(check.message_key, "dependencies.api.execution_error")
+                    self.assertNotIn("SECRET", check.message + check.recommendation)
+                    self.assertEqual(
+                        localize_check(check, "en").message,
+                        "API dependency probe could not verify package availability.",
+                    )
+                    self.assertEqual(
+                        localize_check(check, "zh-TW").message,
+                        "API 依賴探測未能確認套件狀態。",
+                    )
+                if expected_status == Status.FAIL:
+                    self.assertEqual(check.message_key, "dependencies.api.incomplete")
+
+    @unittest.skipUnless(os.name == "posix", "tests Unix multi-version site-packages filtering")
+    def test_api_probe_does_not_accept_packages_from_other_python_site_packages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            venv = root / "apps/api/.venv"
+            python = venv / "bin/python"
+            python.parent.mkdir(parents=True)
+            python.symlink_to(sys.executable)
+            current = f"python{sys.version_info.major}.{sys.version_info.minor}"
+            stale = "python3.9" if current != "python3.9" else "python3.8"
+            stale_site = venv / "lib" / stale / "site-packages"
+            stale_site.mkdir(parents=True)
+            for name in ("fastapi", "uvicorn", "pydantic", "sqlalchemy", "faiss"):
+                (stale_site / name).mkdir()
+            check = _api_dependencies(root)
+        self.assertEqual(check.status, Status.FAIL)
+
+    @unittest.skipUnless(os.name == "posix", "uses a Unix venv interpreter symlink")
+    def test_api_probe_accepts_complete_packages_in_selected_site_packages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            venv = root / "apps/api/.venv"
+            python = venv / "bin/python"
+            python.parent.mkdir(parents=True)
+            python.symlink_to(sys.executable)
+            version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+            site_packages = venv / "lib" / version / "site-packages"
+            site_packages.mkdir(parents=True)
+            for name in ("fastapi", "uvicorn", "pydantic", "sqlalchemy", "faiss"):
+                (site_packages / name).mkdir()
+
+            check = _api_dependencies(root)
+
+        self.assertEqual(check.status, Status.PASS)
+        self.assertEqual(DoctorReport({}, [check]).exit_code, 0)
+
+    def test_api_probe_uses_windows_venv_paths_and_site_packages_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            python = root / "apps/api/.venv/Scripts/python.exe"
+            site_packages = root / "apps/api/.venv/Lib/site-packages"
+            python.parent.mkdir(parents=True)
+            python.touch()
+            site_packages.mkdir(parents=True)
+
+            with patch(
+                "setup_cli.deployments.local.run_command",
+                return_value=CommandResult(str(python), 0, "\n"),
+            ) as run:
+                check = _api_dependencies(root)
+
+        self.assertEqual(check.status, Status.PASS)
+        command = run.call_args.args[0]
+        self.assertEqual(command[0], str(python))
+        self.assertIn("-I", command)
+        self.assertIn("-S", command)
+        self.assertIn("-B", command)
+        self.assertEqual(json.loads(command[-1]), [str(site_packages)])
+        probe = command[command.index("-c") + 1]
+        self.assertIn("sys.platform=='win32'", probe)
+
+    def test_node_and_pnpm_probes_use_target_root_from_external_working_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "target"
+            root.mkdir()
+            (root / "package.json").write_text(
+                '{"packageManager":"pnpm@10.33.0","engines":{"node":">=20"}}',
+                encoding="utf-8",
+            )
+            (root / "apps/api").mkdir(parents=True)
+            (root / "apps/api/pyproject.toml").write_text(
+                '[project]\nrequires-python = ">=3.13"\n', encoding="utf-8"
+            )
+            ordinary = CheckResult("dummy", "test", Status.PASS, "ok")
+            observed_cwds = []
+
+            def command_result(command, timeout=3, cwd=None):
+                observed_cwds.append((command[0], cwd))
+                if command[0] == "brew":
+                    return CommandResult("brew", None, error="not_found")
+                if command[0] == "node" and "--version" in command:
+                    version = "v22.0.0" if cwd == root else "v18.0.0"
+                    return CommandResult("node", 0, version)
+                if command[0] == "pnpm":
+                    # A project shim reports the pinned version only at target root.
+                    version = "10.33.0" if cwd == root else "10.32.0"
+                    return CommandResult("pnpm", 0, version)
+                if command[0] == "uv":
+                    return CommandResult("uv", 0, "uv 0.8.0")
+                if command[0] == "python3":
+                    return CommandResult("python3", 0, "Python 3.13.0")
+                if command[0] == "node":
+                    return CommandResult("node", 0 if cwd == root else 1)
+                return CommandResult(command[0], 1)
+
+            with (
+                patch("setup_cli.deployments.local.run_command", side_effect=command_result),
+                patch("setup_cli.deployments.local._find_python", return_value="python3"),
+                patch("setup_cli.deployments.local._service", return_value=ordinary),
+            ):
+                before = Path.cwd()
+                _, checks = run_diagnostics(
+                    root,
+                    provider=MagicMock(),
+                    platform_adapter=MagicMock(
+                        identify=MagicMock(return_value=({"supported": True}, ordinary))
+                    ),
+                )
+            pnpm_check = next(check for check in checks if check.check_id == "tool.pnpm")
+            node_check = next(check for check in checks if check.check_id == "tool.node")
+            frontend_check = next(
+                check for check in checks if check.check_id == "dependencies.frontend"
+            )
+            self.assertEqual(pnpm_check.status, Status.PASS)
+            self.assertEqual(pnpm_check.detected_version, "10.33.0")
+            self.assertEqual(node_check.status, Status.PASS)
+            self.assertEqual(frontend_check.status, Status.PASS)
+            self.assertIn(("pnpm", root), observed_cwds)
+            self.assertIn(("node", root), observed_cwds)
+            self.assertEqual(Path.cwd(), before)
+
+
+class OutputAndExitTests(unittest.TestCase):
+    def test_exit_code_priority_and_optional_states(self):
+        def report(*checks):
+            return DoctorReport({}, list(checks)).exit_code
+
+        passed = CheckResult("a", "tool", Status.PASS, "ok", required=True)
+        self.assertEqual(report(passed), 0)
+        self.assertEqual(
+            report(CheckResult("a", "tool", Status.FAIL, "missing", required=True)), 1
+        )
+        self.assertEqual(
+            report(
+                CheckResult("a", "tool", Status.ERROR, "error"),
+                CheckResult("b", "tool", Status.FAIL, "missing", required=True),
+            ),
+            2,
+        )
+        self.assertEqual(
+            report(
+                CheckResult("a", "tool", Status.FAIL, "missing", required=True),
+                CheckResult(
+                    "b", "provider", Status.SKIPPED, "unverified", required=True
+                ),
+            ),
+            1,
+        )
+        self.assertEqual(
+            report(
+                CheckResult(
+                    "a", "provider", Status.SKIPPED, "unverified", required=True
+                )
+            ),
+            3,
+        )
+        self.assertEqual(
+            report(check_model("llama3", [], "ollama.chat_model", "provider")),
+            1,
+        )
+        self.assertEqual(
+            report(CheckResult("a", "service", Status.WARNING, "offline")), 0
+        )
+        self.assertEqual(
+            report(
+                CheckResult("a", "tool", Status.WARNING, "unverified", required=True)
+            ),
+            3,
+        )
+
+    def test_json_platform_type_model_name_and_null_strategy(self):
+        report = DoctorReport(
+            {"supported": False},
+            [
+                CheckResult(
+                    "model", "provider", Status.PASS, "ok", model_name="llama3:latest"
+                )
+            ],
+        )
+        payload = json.loads(render_json(report))
+        self.assertIs(payload["platform"]["supported"], False)
+        self.assertEqual(payload["exit_code"], 0)
+        self.assertEqual(payload["checks"][0]["model_name"], "llama3:latest")
+        self.assertIsNone(payload["checks"][0]["detected_version"])
+        self.assertIsNone(payload["checks"][0]["required_version"])
+        private = render_json(
+            DoctorReport(
+                {},
+                [
+                    CheckResult(
+                        "x",
+                        "x",
+                        Status.WARNING,
+                        "/Users/synthetic-user/Library/private.env",
+                    )
+                ],
+            )
+        )
+        self.assertNotIn("synthetic-user", private)
+
+    def test_model_name_absolute_paths_are_redacted_but_registry_names_are_kept(self):
+        model_names = [
+            "/opt/local/synthetic-user/models/private",
+            r"C:\Users\synthetic-user\models\private",
+            "registry.example:5000/team/model:Q4",
+            "namespace/model:latest",
+        ]
+        report = DoctorReport(
+            {},
+            [
+                CheckResult("model", "provider", Status.PASS, "model", model_name=name)
+                for name in model_names
+            ],
+        )
+        payload = json.loads(render_json(report))
+        displayed_names = [check["model_name"] for check in payload["checks"]]
+        self.assertEqual(displayed_names[:2], ["[local path omitted]"] * 2)
+        self.assertEqual(displayed_names[2:], model_names[2:])
+
+    def test_missing_model_recommendation_does_not_leak_absolute_path(self):
+        model_path = "/opt/local/synthetic-user/models/private"
+        check = check_model(model_path, [], "ollama.chat_model", "provider")
+        report = DoctorReport({}, [check])
+        json_output = render_json(report)
+        terminal_output = io.StringIO()
+        render_terminal(
+            report,
+            "en",
+            Console(file=terminal_output, color_system=None, force_terminal=False),
+        )
+
+        self.assertNotIn(model_path, json_output)
+        self.assertNotIn(model_path, terminal_output.getvalue())
+        self.assertIn("[local path omitted]", json_output)
+        self.assertIn("[local path omitted]", terminal_output.getvalue())
+
+        ordinary_check = check_model("llama3:latest", [], "ollama.chat_model", "provider")
+        ordinary_report = DoctorReport({}, [ordinary_check])
+        self.assertIn("llama3:latest", render_json(ordinary_report))
+        ordinary_terminal = io.StringIO()
+        render_terminal(
+            ordinary_report,
+            "en",
+            Console(file=ordinary_terminal, color_system=None, force_terminal=False),
+        )
+        self.assertIn("llama3:latest", ordinary_terminal.getvalue())
+
+    def test_localized_keys_are_complete_for_supported_messages(self):
+        from setup_cli.locales import CATALOG, localize_check
+
+        for key, pair in CATALOG.items():
+            result = localize_check(
+                CheckResult(
+                    "x",
+                    "test",
+                    Status.WARNING,
+                    "English",
+                    message_key=key,
+                    message_params={"tool": "Tool"},
+                ),
+                "zh-TW",
+            )
+            self.assertEqual(result.message, pair[1].format(tool="Tool"), key)
+            english = localize_check(
+                CheckResult(
+                    "x",
+                    "test",
+                    Status.WARNING,
+                    "Fallback",
+                    message_key=key,
+                    message_params={"tool": "Tool"},
+                ),
+                "en",
+            )
+            self.assertEqual(english.message, pair[0].format(tool="Tool"), key)
+
+    def test_doctor_import_with_bytecode_disabled_creates_no_cache(self):
+        source = Path(__file__).parents[1] / "setup_cli"
+        with tempfile.TemporaryDirectory() as directory:
+            copied = Path(directory) / "setup_cli"
+            shutil.copytree(
+                source, copied, ignore=shutil.ignore_patterns("__pycache__")
+            )
+            code = (
+                f"import sys; sys.path.insert(0, {str(Path(directory))!r}); "
+                "import setup_cli.doctor"
+            )
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", code],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(list(copied.rglob("__pycache__")))
+
+    def test_rich_dynamic_markup_and_control_characters_are_plain_text(self):
+        output = io.StringIO()
+        report = DoctorReport(
+            {},
+            [
+                CheckResult(
+                    "tool.node",
+                    "tool",
+                    Status.PASS,
+                    "[bold red]fake\x1b[2J /Users/synthetic-user/secret.txt",
+                    model_name="[link]model",
+                ),
+                CheckResult(
+                    "model.path",
+                    "provider",
+                    Status.WARNING,
+                    "Path-like model name",
+                    model_name="/opt/local/synthetic-user/models/private",
+                ),
+                CheckResult(
+                    "model.windows_path",
+                    "provider",
+                    Status.WARNING,
+                    "Windows path-like model name",
+                    model_name=r"C:\Users\synthetic-user\models\private",
+                ),
+                CheckResult(
+                    "model.registry",
+                    "provider",
+                    Status.PASS,
+                    "Registry model",
+                    model_name="registry.example:5000/team/model:Q4",
+                ),
+            ],
+        )
+        render_terminal(
+            report,
+            "en",
+            Console(file=output, force_terminal=True, color_system="truecolor"),
+        )
+        value = output.getvalue()
+        self.assertIn("[bold red]fake", value)
+        self.assertIn("[link]model", value)
+        self.assertNotIn("\x1b[2J", value)
+        self.assertNotIn("tool.node", value)
+        self.assertNotIn("synthetic-user", value)
+        self.assertIn("[local path omitted]", value)
+        self.assertIn("registry.example:5000/team/model:Q4", value)
+
+    def test_localized_headers_and_names(self):
+        output = io.StringIO()
+        report = DoctorReport(
+            {}, [CheckResult("platform.support", "platform", Status.PASS, "Supported")]
+        )
+        render_terminal(report, "zh-TW", Console(file=output, force_terminal=False))
+        value = output.getvalue()
+        for label in ("檢查項目", "狀態", "詳細資訊", "平台支援"):
+            self.assertIn(label, value)
+        self.assertNotIn("platform.support", value)
+        english_output = io.StringIO()
+        render_terminal(
+            report, "en", Console(file=english_output, force_terminal=False)
+        )
+        for label in ("Check", "Status", "Details", "Platform Support"):
+            self.assertIn(label, english_output.getvalue())
+
+    @patch(
+        "setup_cli.doctor.LocalDeployment.diagnose",
+        return_value=(
+            {},
+            [CheckResult("required", "tool", Status.SKIPPED, "unknown", required=True)],
+        ),
+    )
+    def test_cli_exit_code_three(self, _diagnose):
+        with patch("builtins.print"):
+            self.assertEqual(main(["--format", "json"]), 3)
+
+    @patch(
+        "setup_cli.doctor.LocalDeployment.diagnose",
+        return_value=(
+            {},
+            [CheckResult("required", "tool", Status.FAIL, "missing", required=True)],
+        ),
+    )
+    def test_cli_exit_code_one(self, _diagnose):
+        with patch("builtins.print"):
+            self.assertEqual(main(["--format", "json"]), 1)
+
+    @patch(
+        "setup_cli.doctor.LocalDeployment.diagnose",
+        return_value=(
+            {},
+            [CheckResult("required", "tool", Status.PASS, "available", required=True)],
+        ),
+    )
+    def test_cli_exit_code_zero(self, _diagnose):
+        with patch("builtins.print"):
+            self.assertEqual(main(["--format", "json"]), 0)
+
+    @patch(
+        "setup_cli.doctor.LocalDeployment.diagnose",
+        side_effect=RuntimeError("sensitive"),
+    )
+    def test_internal_error_exit_code_and_redaction(self, _diagnose):
+        output = io.StringIO()
+        with patch("sys.stdout", output):
+            self.assertEqual(main(["--format", "json"]), 2)
+        self.assertNotIn("sensitive", output.getvalue())
+
+    def test_cli_default_invocation_keeps_repository_root_and_text_output(self):
+        doctor_module = sys.modules["setup_cli.doctor"]
+        expected_root = Path(doctor_module.__file__).resolve().parents[3]
+        with (
+            patch(
+                "setup_cli.doctor.LocalDeployment.diagnose", return_value=({}, [])
+            ) as diagnose,
+            patch("setup_cli.ui.terminal.render_terminal") as render,
+        ):
+            self.assertEqual(main([]), 0)
+        diagnose.assert_called_once_with(expected_root)
+        render.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

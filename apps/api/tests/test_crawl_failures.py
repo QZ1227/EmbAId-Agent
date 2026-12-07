@@ -84,9 +84,7 @@ async def test_robots_denial_is_saved_and_returned_by_api(
     authed_client: AsyncClient, ingestion_env: FakeSearchBackend
 ) -> None:
     project_id = await _project(authed_client)
-    fetcher = _StaticFetcher(
-        {"https://example.test/robots.txt": "User-agent: *\nDisallow: /"}
-    )
+    fetcher = _StaticFetcher({"https://example.test/robots.txt": "User-agent: *\nDisallow: /"})
     runtime.set_overrides(page_fetcher=fetcher)
 
     created = await authed_client.post(
@@ -190,9 +188,7 @@ async def test_crawl_site_skips_failing_subpages_and_blocked_robots(
 ) -> None:
     home_html = (
         "<html><title>Home</title><main>"
-        '<a href="/blocked">Blocked</a>'
-        + "Useful home content. " * 20
-        + "</main></html>"
+        '<a href="/blocked">Blocked</a>' + "Useful home content. " * 20 + "</main></html>"
     ).encode()
     _patch_http_routes(
         monkeypatch,
@@ -220,3 +216,156 @@ async def test_http_fetcher_reports_status_without_network(
     _patch_http_routes(monkeypatch, {"https://example.test/": _StubResponse(status_code)})
     with pytest.raises(CrawlFailure, match=message):
         await HttpPageFetcher().fetch("https://example.test/")
+
+
+@pytest.mark.parametrize("max_pages", [0, 501, 1.5, True, "12"])
+async def test_crawl_page_limit_rejects_out_of_range_or_non_integer(
+    authed_client: AsyncClient, max_pages: object
+) -> None:
+    project_id = await _project(authed_client)
+    created = await authed_client.post(
+        f"/v1/projects/{project_id}/sources",
+        json={
+            "type": "url_crawl",
+            "config": {"url": "https://example.test/", "max_pages": max_pages},
+        },
+    )
+    assert created.status_code == 400
+    assert "between 1 and 500" in created.text
+
+
+@pytest.mark.parametrize("queued", [False, True])
+async def test_crawl_progress_tracks_discovery_and_indexing(
+    authed_client: AsyncClient,
+    ingestion_env: FakeSearchBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    queued: bool,
+) -> None:
+    project_id = await _project(authed_client)
+    base = f"/v1/projects/{project_id}/sources"
+    snapshots = []
+
+    class Fetcher(_StaticFetcher):
+        async def fetch(self, url: str) -> str | None:
+            if url == "https://example.test/second":
+                listing = await authed_client.get(base)
+                snapshots.append(listing.json()[0])
+            return await super().fetch(url)
+
+    fetcher = Fetcher(
+        {
+            "https://example.test": '<main>First document. <a href="/second">Read next</a>'
+            '<a href="/broken">Broken link</a></main>',
+            "https://example.test/second": "<main>Second document.</main>",
+        }
+    )
+    runtime.set_overrides(page_fetcher=fetcher)
+    queued_jobs = []
+
+    async def enqueue(name, *args):
+        if queued:
+            queued_jobs.append((name, args))
+            return name
+        return None
+
+    monkeypatch.setattr(jobs, "enqueue", enqueue)
+    response = await authed_client.post(
+        base,
+        json={
+            "type": "url_crawl",
+            "config": {"url": "https://example.test/", "delay": 0},
+        },
+    )
+    assert response.status_code == 201
+    source_id = response.json()["id"]
+    path = f"/v1/sources/{source_id}"
+    if queued:
+        assert queued_jobs.pop(0) == ("ingest_source", (source_id,))
+        await jobs.ingest_source({}, source_id)
+        indexing = (await authed_client.get(path)).json()
+        assert indexing["status"] == "processing"
+        assert indexing["progress"]["phase"] == "indexing"
+        assert indexing["progress"]["documents_total"] == 2
+        assert indexing["progress"]["documents_indexed"] == 0
+        for job, args in queued_jobs:
+            assert job == "ingest_document"
+            await jobs.ingest_document({}, *args)
+            assert (await jobs.ingest_document({}, *args))["status"] == "skipped"
+
+    assert snapshots[0]["status"] == "processing"
+    assert snapshots[0]["progress"]["phase"] == "crawling"
+    assert snapshots[0]["progress"]["pages_fetched"] == 1
+    done = (await authed_client.get(path)).json()
+    assert done["status"] == "ready"
+    assert done["progress"]["phase"] == "finished"
+    assert done["progress"]["pages_failed"] == 1
+    assert done["progress"]["page_error"]
+    assert done["progress"]["documents_indexed"] == 2
+    assert done["progress"]["documents_failed"] == 0
+
+
+async def test_crawl_reports_partial_indexing_when_dispatch_fails(
+    authed_client: AsyncClient,
+    ingestion_env: FakeSearchBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_id = await _project(authed_client)
+    base = f"/v1/projects/{project_id}"
+    runtime.set_overrides(
+        page_fetcher=_StaticFetcher(
+            {
+                "https://example.test": '<main>First document. <a href="/next">Next</a></main>',
+                "https://example.test/next": "<main>Second document.</main>",
+            }
+        )
+    )
+    dispatches = 0
+
+    async def enqueue(name, *args):
+        nonlocal dispatches
+        if name == "ingest_document":
+            dispatches += 1
+            if dispatches == 2:
+                raise OSError("Queue connection lost")
+        return None
+
+    monkeypatch.setattr(jobs, "enqueue", enqueue)
+    created = await authed_client.post(
+        f"{base}/sources",
+        json={"type": "url_crawl", "config": {"url": "https://example.test/", "delay": 0}},
+    )
+    source_id = created.json()["id"]
+    source = (await authed_client.get(f"/v1/sources/{source_id}")).json()
+    assert source["status"] == "ready"
+    assert source["progress"]["phase"] == "finished"
+    assert source["progress"]["documents_indexed"] == 1
+    assert source["progress"]["documents_failed"] == 1
+    docs = (await authed_client.get(f"{base}/documents")).json()
+    assert {doc["status"] for doc in docs} == {"ready", "failed"}
+
+
+async def test_crawl_fetch_failure_keeps_existing_document_and_index(
+    authed_client: AsyncClient, ingestion_env: FakeSearchBackend
+) -> None:
+    project_id = await _project(authed_client)
+    base = f"/v1/projects/{project_id}"
+    fetcher = _StaticFetcher({"https://example.test": "<main>Original content.</main>"})
+    runtime.set_overrides(page_fetcher=fetcher)
+    created = await authed_client.post(
+        f"{base}/sources",
+        json={"type": "url_crawl", "config": {"url": "https://example.test/", "delay": 0}},
+    )
+    source_id = created.json()["id"]
+    original_chunks = ingestion_env.chunks.copy()
+    assert original_chunks
+
+    fetcher.responses.clear()
+    rerun = await authed_client.post(f"/v1/sources/{source_id}/reindex")
+    assert rerun.status_code == 200
+    failed = (await authed_client.get(f"/v1/sources/{source_id}")).json()
+    assert failed["status"] == "failed"
+    assert failed["progress"]["phase"] == "finished"
+    assert ingestion_env.chunks == original_chunks
+    docs = (await authed_client.get(f"{base}/documents")).json()
+    assert len(docs) == 1
+    assert docs[0]["status"] == "ready"
