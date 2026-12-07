@@ -20,7 +20,7 @@ import {
   StateBlock,
 } from "@/components/ui";
 import { apiBaseUrl } from "@/lib/api/config";
-import type { ApiKey, ApiKeyType } from "@/lib/api/types";
+import type { AllowedOriginType, ApiKey, ApiKeyType } from "@/lib/api/types";
 import { useAuth } from "@/lib/auth/context";
 import { errorMessage, useAsyncData, useCopy } from "@/lib/hooks";
 import { useI18n, type TranslateFn } from "@/lib/i18n";
@@ -43,6 +43,7 @@ interface KeysStore {
 }
 
 type EditMode = "rename" | "origins";
+const originTypes = ["website", "app"] as const;
 
 interface Editing {
   key: ApiKey;
@@ -64,7 +65,9 @@ function KeyEditor({
 }) {
   const { api } = useAuth();
   const [name, setName] = useState(editing.key.name);
-  const [origins, setOrigins] = useState(editing.key.allowed_origins.join(", "));
+  const [origins, setOrigins] = useState(editing.key.allowed_origins);
+  const [originType, setOriginType] = useState<AllowedOriginType>("website");
+  const [drafts, setDrafts] = useState({ website: "", app: "" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -76,10 +79,16 @@ function KeyEditor({
         editing.mode === "rename"
           ? { name: name.trim() || editing.key.name }
           : {
-              allowed_origins: origins
-                .split(",")
-                .map((item) => item.trim())
-                .filter(Boolean),
+              allowed_origins: [
+                ...origins,
+                ...originTypes.flatMap((type) =>
+                  drafts[type]
+                    .split(",")
+                    .map((item) => item.trim())
+                    .filter(Boolean)
+                    .map((value) => ({ type, value })),
+                ),
+              ],
             };
       await api.apiKeys.update(projectId, editing.key.id, body);
       onSaved();
@@ -110,13 +119,50 @@ function KeyEditor({
           <Input value={name} onChange={(e) => setName(e.target.value)} />
         </Field>
       ) : (
-        <Field label={t("embed.allowedOrigins")} hint={t("embed.allowedOriginsHint")}>
-          <Input
-            value={origins}
-            placeholder="https://example.com"
-            onChange={(e) => setOrigins(e.target.value)}
-          />
-        </Field>
+        <>
+          {origins.length > 0 && (
+            <ul>
+              {origins.map((origin) => (
+                <li key={origin}>
+                  {origin}{" "}
+                  <Button
+                    aria-label={`${t("embed.removeOrigin")} ${origin}`}
+                    onClick={() => setOrigins(origins.filter((item) => item !== origin))}
+                  >
+                    {t("embed.removeOrigin")}
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <Field label={t("embed.originType")} htmlFor="origin-type">
+            <Select
+              id="origin-type"
+              value={originType}
+              onChange={(e) => setOriginType(e.target.value === "app" ? "app" : "website")}
+            >
+              <option value="website">{t("embed.websiteOrigin")}</option>
+              <option value="app">{t("embed.nativeAppId")}</option>
+            </Select>
+          </Field>
+          <Field
+            label={t("embed.newOrigins")}
+            htmlFor="new-origins"
+            hint={
+              <>
+                {t(originType === "website" ? "embed.allowedOriginsHint" : "embed.appIdsHint")}{" "}
+                {t("embed.emptyOriginsHint")}
+              </>
+            }
+          >
+            <Input
+              id="new-origins"
+              value={drafts[originType]}
+              placeholder={originType === "website" ? "https://example.com" : "com.example.app"}
+              onChange={(e) => setDrafts({ ...drafts, [originType]: e.target.value })}
+            />
+          </Field>
+        </>
       )}
       {error && <InlineNotice>{error}</InlineNotice>}
     </Dialog>
