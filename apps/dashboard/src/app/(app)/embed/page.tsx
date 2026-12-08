@@ -20,6 +20,7 @@ import {
   StateBlock,
 } from "@/components/ui";
 import { apiBaseUrl } from "@/lib/api/config";
+import { ApiError } from "@/lib/api/errors";
 import type { AllowedOriginType, ApiKey, ApiKeyType } from "@/lib/api/types";
 import { useAuth } from "@/lib/auth/context";
 import { errorMessage, useAsyncData, useCopy } from "@/lib/hooks";
