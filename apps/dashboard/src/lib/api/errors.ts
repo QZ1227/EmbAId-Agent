@@ -49,4 +49,3 @@ export function parseError(status: number, body: unknown): ApiError {
 
   return new ApiError(status, "error", `request failed with status ${status}`);
 }
-

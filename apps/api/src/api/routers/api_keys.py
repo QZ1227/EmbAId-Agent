@@ -18,6 +18,13 @@ router = APIRouter(prefix="/v1", tags=["api-keys"])
 KeyType = Literal["publishable", "secret", "sandbox"]
 
 
+class InvalidPublishableKey(NotFound):
+    code = "invalid_publishable_key"
+
+    def __init__(self) -> None:
+        super().__init__("active publishable key not found for this project")
+
+
 class AllowedOriginEntry(BaseModel):
     type: Literal["website", "app"]
     value: str
